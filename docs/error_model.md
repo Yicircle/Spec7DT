@@ -1,0 +1,324 @@
+# Catalogue error model (Spec7DT 0.17)
+
+The SED-fitting catalogue made by `execute_pipeline` (and stored as
+`image_set.last_catalog`) reports, for every band, the flux `F` and an error
+`<band>_err`. Since 0.17 that error is the **total** error: the statistical
+error combined in quadrature with the band's fractional systematic
+(calibration) error. Each part is also published separately, so a fitter can
+build a full covariance matrix if it needs one.
+
+## The model
+
+For band *b* of a galaxy, after every image step:
+
+| symbol | meaning |
+|---|---|
+| `s` | statistical error per pixel or bin: the band's error map (`image_set.error`) after every image step |
+| `f_p` | plane-independent fractional systematic; independent between bands |
+| `f_g` | group-common fractional systematic; fully correlated between bands of the same group |
+| group | `SPHEREx:D<detector>`, `7DT`, `WISE`, `SDSS`, ... |
+| ρ | pixel noise correlation of the final grid (`image_set.get_noise_correlation`) |
+
+**Pixels and bins**
+
+```
+err = sqrt(s² + (f_p² + f_g²) F²)
+```
+
+The S/N mask (a pixel is set to NaN when `s > 0.5 F`) uses the statistical
+error `s` only, so a systematic floor never removes bright pixels. The flux cut
+(more than half the bands must have `F > 0`) is unchanged.
+
+**Integrated (total) rows** (`add_total_flux_rows`, used by
+`prepare_galaxy_catalogs`, `write_catalog(include_total=True)` and
+`plot_sed(row="total")`):
+
+```
+F_T   = Σ F_i                            over the rows present in the catalogue
+s_T²  = Σ_ij s_i s_j ρ(i − j)            over the same rows
+sys_T = sqrt(f_p² + f_g²) · |F_T|
+err_T = sqrt(s_T² + sys_T²)
+```
+
+The systematic term is applied to the total flux, not summed pixel by pixel,
+because a calibration error scales every pixel of a band in the same way. The
+statistical errors `s_i` are recovered from the catalogue as
+`sqrt(max(err² − (f_p² + f_g²) F², 0))`, so the result is the same for every
+caller, including a catalogue that has been filtered by the user.
+
+Pixel noise correlation matters for totals. A PSF-homogenised SPHEREx band has
+`Σρ ≈ 11–13` at the native pixel scale. A sum over an extended region
+therefore has a statistical error about 3.5 times larger than a white-noise
+quadrature sum. Convolution, registration and binning update ρ, as described
+in `docs/spherex_psfcommon.md`.
+
+## Where the fractions come from
+
+| bands | `f_p` | `f_g` | `fraction_source` |
+|---|---|---|---|
+| SPHEREx PSF-homogenised, `PLQVER` ≥ 6 | `SYS_*` components whose `SYSCORR` scope is `PLANE` (in quadrature) | all other components (`DETECTOR` scope) | `SPHEREx:SYSCORR` |
+| SPHEREx PSF-homogenised, `SYSCORR` outside the PLQVER 6.x grammar | `SYS_FRAC` | 0 | `SPHEREx:SYS_FRAC-diagonal` |
+| SPHEREx PSF-homogenised, `PLQVER` < 6 (not supported; warned) | `SYS_DICHROIC` | `SYS_PSF` | `SPHEREx:v4-components` |
+| SPHEREx PSF-homogenised, only `SYS_FRAC` | 0 | `SYS_FRAC` | `SPHEREx:SYS_FRAC` |
+| SPHEREx native mosaics | 0 | 0.03 (SPHEREx Explanatory Supplement v2.1, Eq. 19) | `SPHEREx:native-ES-v2.1` |
+| 7DT | 0 | `max(1 − 10^(−0.4·EZP), 1 %)`, at least 1.5 % for m400 and bluer; `EZP` is the error of the zero point used (header `EZPKEY`: `EZP_TOT` or `EZP_AUTO`) | `7DT:EZP_TOT` / `7DT:EZP_AUTO` / `7DT:minimum` |
+| GALEX, SDSS, 2MASS, WISE, Spitzer | 0 | DustPedia calibration table (Clark et al. 2018) | `default:DustPedia` |
+| other observatories | 0 | 0, with one warning | `unknown` |
+
+For DR1 cubes, `f_p² + f_g²` equals `SYS_FRAC²` (`SPXSYS`); `SYS_FRAC`
+replaces the official 3 %, it is not added to it. The statistical error `s` of
+SPHEREx bands already includes `ERRSCALE` (applied at import, header
+`SPXERRSA`). This is not double counting: every `SYS_*` component was measured
+beyond the ERRSCALE-inflated statistical error (producer answer Q10c), so
+leaving ERRSCALE out would under-estimate the total error. `EXTBIAS`
+(`SPXEXTB`) and the wing keys are recorded in the band headers but not applied.
+
+## Configuration
+
+`execute_pipeline(..., error_model_config=...)` takes an `ErrorModelConfig`, a
+dict, or `None`:
+
+```python
+from Spec7DT.noise import ErrorModelConfig
+
+config = ErrorModelConfig(
+    calibration_floor={"WISE": {"w1": 0.024}, "UKIRT": 0.03},  # band, then observatory-wide
+    use_default_calibration_floor=True,  # False: only the overrides above (SPHEREx unaffected)
+    systematic_errors=True,               # False: _err is the statistical error only
+    correlated_totals=True,               # False: totals use white-noise quadrature
+    poisson=("7DT",),                     # source Poisson term on estimated error maps; False: off
+    frame_exptime={},                     # e.g. {"7DT": 60.0}: seconds per frame (overrides the header)
+    effective_gain={},                    # e.g. {"7DT": 27.3}: e-/ADU of the coadd
+    measure_correlation=("7DT",),         # measure native pixel correlation on sky; False: off
+    correlation_max_lag=3,                # lags measured (pixels)
+)
+```
+
+### 7DT zero point
+
+`execute_pipeline(..., unit_config=...)` selects the 7DT ADU → mJy zero point:
+
+```python
+unit_config={"7DT": {"zp_keys": ["ZP_TOT", "ZP_AUTO"]}}  # default: first key present wins
+unit_config={"7DT": {"zp_keys": ["ZP_AUTO"]}}            # Spec7DT <= 0.16 (bit-identical)
+```
+
+`ZP_TOT` is the total-flux zero point, `ZP_5 − 2.5 log10 EE(5″)` from the
+coadd's ePSF; `ZP_AUTO` is fitted on Kron fluxes, which hold about 90–95 % of
+a star's light, so it makes extended emission too bright. Since flux ∝
+10^(−0.4·ZP), `ZP_TOT − ZP_AUTO` = +0.06…+0.16 mag lowers 7DT fluxes by
+5–14 %. Neither key present: `KeyError` listing the keys searched. The
+converted header records `ZPKEY`, `ZPUSED`, `EZPKEY` and (when the card
+exists) `EZPUSED`; the 7DT calibration floor reads the `EZPKEY` card, so the
+zero-point error is never mixed into the pixel error maps. Runs resumed from
+checkpoints written before `unit_config` existed keep `ZP_AUTO`.
+
+`calibration_floor` does not apply to SPHEREx: its fractions come from the
+product (`SYS_*` columns, or the ES v2.1 value for native mosaics). A SPHEREx
+entry is ignored with a warning.
+
+**Comparison with 0.16.** `systematic_errors=False` and
+`correlated_totals=False` switch off only the catalogue terms. The catalogue
+values and totals equal those of Spec7DT 0.16 only when, in addition,
+
+* `poisson=False` (the 7DT source Poisson term changes estimated error maps), and
+* no image step propagates a noise correlation: no non-delta PSF kernel on a
+  band with a stored correlated ρ, no registration onto a different pixel grid,
+  and no binning of a band with a stored ρ. These image-step factors are not
+  controlled by `ErrorModelConfig`; they correct the error maps themselves
+  (for example, a white band downsampled by SWarp has its linearly averaged
+  error map divided by about `N`).
+
+One intended difference remains in every case: EAZY-style `E_<band>` errors in
+total rows are combined in quadrature, where 0.16 summed them linearly. This
+applies to every catalogue, including DataFrames without error-model metadata.
+
+### 7DT source Poisson term
+
+An error map estimated from the sky RMS (no `_err` file) describes only the
+background noise. For observatories listed in `poisson` (default: 7DT), the
+background step adds the source shot noise:
+
+```
+var += max(I, 0) / g_eff        I: background-subtracted data in ADU
+g_eff = c · N · EGAIN
+```
+
+* `N`, the number of combined frames, in this order:
+  1. `EXPTIME / frame_exptime[observatory]` when set by the user;
+  2. the header: `NCOMBINE`, else the number of SWarp `FILEnnnn` cards
+     (one per input frame, written by `WRITE_FILEINFO`);
+  3. the `EXPTIME` rule: 100 s frames when `EXPTIME` is a multiple of 100 s,
+     else 60 s when it is a multiple of 60 s, else 100 s with a warning.
+
+  The header count matters: the NGC 3627 7DT coadds are built from 60 s frames
+  in every band (`EXPTIME / N_FILE = 60`), but seven of them (m400, m475, m575,
+  m675, m700, m850, m875) have totals that are multiples of 300 s, where the
+  rule alone would assume 100 s frames and over-estimate the Poisson variance
+  by 1.67×.
+* `c`: 2/π for `COMBINET = 'MEDIAN'` (also assumed, with a warning, when
+  `COMBINET` is missing or unknown), 1 for `MEAN`/`AVERAGE`/`WEIGHTED`. For
+  `COMBINET = 'SUM'`, `g_eff = EGAIN`.
+* `effective_gain[observatory]` replaces `g_eff` directly. Without a usable
+  gain the term is skipped with a warning.
+* Header cards: `ERRPOIS = T`, `GAINEFF` (e-/ADU) and `NFRAMES` (its comment names
+  the source: `NCOMBINE`, `FILE cards`, `config` or `EXPTIME rule`).
+
+Bands with a provided error map are not changed.
+
+## Metadata and components
+
+The model travels with the catalogue:
+
+* `df.attrs["spec7dt_error_model"]` and
+  `image_set.last_catalog.filter_metadata["spec7dt_error_model"]`. Both hold
+  `{"version": 1, "systematic_errors", "correlated_totals", "galaxies": {g:
+  {"shape": [ny, nx], "bands": {<flux column>: {"error_column", "observatory",
+  "band", "f_sys_plane", "f_sys_group", "group", "detector", "rho", "rho_total",
+  "fraction_source", "zp_key", "zp_used", "ezp_key", "ezp_used"}}}}}`. The
+  `zp_*` fields name the zero point of the unit conversion (`None` for bands
+  without one). The mapping is shared between copies of the
+  DataFrame, so treat it as read-only. Row id `<galaxy>_<flat index>` locates
+  the pixel on the final image grid.
+* FITS catalogues (`write_catalog`) get one `<GAL>_ERRMODEL` table per galaxy.
+  Its columns are `flux_column`, `error_column`, `observatory`, `band`,
+  `group`, `detector` (−1 if none), `f_sys_plane`, `f_sys_group`, `f_sys`,
+  `rho_total`, `NCORRF3`, `fraction_source`, `rho` (JSON), `zp_key`,
+  `zp_used`, `ezp_key` and `ezp_used` (`""`/NaN when none; absent in
+  catalogues written before ZP_TOT support). Its header holds
+  `EMGAL`, `EMVER`, `EMNY`, `EMNX`, `EMSYSERR` and `EMCORTOT`. Every existing HDU
+  and column is unchanged, so readers of older catalogues keep working. ASCII
+  drilling sidecars carry the same model under `error_model`.
+
+```python
+from Spec7DT.utils.file_generator import error_components, read_catalog_error_model
+
+parts = error_components(image_set.last_catalog)
+# id, column, flux, error, stat, sys_plane (= f_p|F|), sys_group (= f_g|F|), group, detector
+
+model = read_catalog_error_model("catalog.fits")      # from the *_ERRMODEL tables
+parts = error_components(table_dataframe, error_model=model)
+```
+
+**Keep the model with the catalogue.** Total rows need the model to recover
+the statistical errors; without it every `_err`/`E_` column is summed in
+quadrature as if it were purely statistical, which averages the systematic
+term down by about `sqrt(N)`. `add_total_flux_rows` warns in these cases:
+
+* `pandas.concat` of catalogues from different runs drops `DataFrame.attrs`
+  that differ. Use `concat_catalogs([...], ignore_index=True)` from
+  `Spec7DT.utils`, which merges the per-galaxy models.
+* Renaming flux or error columns keeps `attrs` but the model keys no longer
+  match the columns; the unmatched error columns are named in the warning.
+* A catalogue read back from FITS or CSV: pass
+  `error_model=read_catalog_error_model("catalog.fits")`.
+
+Pickled catalogues store the model as a plain dict, so they load without
+Spec7DT 0.17.
+
+A full covariance between bands *a* and *b* of one pixel or total is
+`δ_ab (s_a² + (f_p,a F_a)²) + [group_a == group_b] f_g,a F_a f_g,b F_b`.
+
+`SedDrillSession` shows total errors in absolute mode. In ratio mode it uses
+the statistical errors, because a band's systematic error scales every pixel
+alike and cancels in a pixel-to-pixel ratio.
+
+## Do not count the systematic error twice
+
+The catalogue errors already contain the calibration and systematic terms.
+
+* **CIGALE:** set `additionalerror = 0.0`, or only a model-mismatch term. The
+  default 10 % would be added again in quadrature.
+* **eazy-py:** set `SYS_ERR = 0` (the template error function is separate and
+  may stay).
+* Other fitters: do not add a separate flux-calibration floor.
+
+If a fitter can use a covariance matrix, take the stat, plane and group parts
+from `error_components` and add `_err` only in that form.
+
+## Literature basis
+
+* **Calibration in quadrature, systematic on the total:** Aniano et al. (2012)
+  add the calibration uncertainty in quadrature to the per-pixel noise in
+  resolved dust SED fitting. Resolved SED studies with CIGALE (e.g. Boquien et
+  al. 2016) also combine per-pixel noise with calibration uncertainties. In this
+  model a fully correlated calibration error enters the integrated flux once,
+  `f |F_T|`, and does not average down over pixels.
+* **SPHEREx:** the form `err² = stat² + (SYS·F)²` is the Explanatory
+  Supplement v2.1, §3.3 Note 1, Eq. 19. For PSF-homogenised products the terms
+  (`SYS_*` components with their `SYSCORR` scopes, `ERRSCALE`, `NOISE_CORR`)
+  come from the producer's product documentation (`PLANE_QUALITY` v6.2 header
+  and module docstring). The statistical term departs from the official rule
+  in two places: exact propagation of the pixel correlation and the empirical
+  `ERRSCALE`. Native mosaics use the official 3 %.
+* **Calibration floors:** DustPedia (Clark et al. 2018) for GALEX, SDSS,
+  2MASS, WISE and Spitzer. For 7DT, the uncertainty of the zero point used
+  for the unit conversion (`EZP_TOT` with `ZP_TOT`, else `EZP_AUTO`; Kim et
+  al. 2024), with a 1 % floor (1.5 % at m400 and bluer).
+* **Correlated noise in apertures:** resampled and convolved images have
+  correlated pixel noise, so aperture errors grow faster than `sqrt(N)`. The
+  empty-aperture method measures this directly (Gawiser et al. 2006; Whitaker et
+  al. 2011; Skelton et al. 2014). Spec7DT propagates ρ through every image step
+  and uses `Σ_ij s_i s_j ρ(i − j)`. Empty apertures on the final images are a
+  useful independent check (see below).
+
+## Native noise correlation of other bands
+
+PSF-homogenised SPHEREx bands start with the product's ρ (`NOISE_CORR`).
+Resampled coadds are not white either: the 7DT coadds (`RESAMPT1 = 'LANCZOS3'`)
+have `ρ(±1) ≈ 0.1`, `ρ(±2) ≈ −0.04` and `Σρ ≈ 1.6–1.9`. Treated as white, their
+aperture, binned and total statistical errors come out 15–40 % low.
+
+For observatories listed in `measure_correlation` (default: 7DT) the background
+step (or the error-estimation step) therefore measures ρ on source-free sky
+when the band has no correlation of its own (no stored ρ, no `NCORR*` cards):
+
+* the background-subtracted image is cut into 512 × 512 tiles and the (up to)
+  eight tiles with the most usable sky are used, so the galaxy is avoided;
+* sources are positive excursions above 4σ of a 5 × 5 mean, plus single pixels
+  beyond ±6σ, grown by 5 pixels (detection on the smoothed map keeps the mask
+  from biasing the covariance);
+* a 33 × 33 masked local mean is subtracted, and its known bias is corrected;
+* lags up to `correlation_max_lag` (default 3, the LANCZOS3 support) are pooled
+  over the tiles and normalised at zero lag.
+
+The result is stored like any other ρ, written as `NCORRF2..16`/`NCORRTOT`
+with `RHOSRC = 'SKY-L3'`, and propagated through convolution, registration,
+binning, checkpoints and totals. If no tile has enough sky, an alert is raised
+and the band stays white. Bands with a provided error map and no background
+step are not measured; store ρ yourself in that case:
+
+```python
+from Spec7DT.noise import empty_aperture_check, measure_sky_noise_correlation
+
+rho, info = measure_sky_noise_correlation(sky_subtracted, invalid_mask, max_lag=3)
+image_set.set_noise_correlation(galaxy, observatory, band, rho)   # propagated by every step
+
+# Independent check on any image: ratio ≈ 1 when the errors are right.
+empty_aperture_check(data, error_map, sky_mask, rho, sizes=(3, 5, 9))
+```
+
+Check on the NGC 3627 7DT coadds (square empty apertures, measured scatter /
+predicted error):
+
+| band | ρ | 3 px | 5 px | 9 px | 15 px |
+|---|---|---|---|---|---|
+| m400 | white | 1.17 | 1.21 | 1.40 | 1.38 |
+| m400 | measured (lag 3) | 1.02 | 1.00 | 1.09 | 1.05 |
+| m650 | white | 1.15 | 1.24 | 1.36 | 1.52 |
+| m650 | measured (lag 3) | 1.01 | 1.03 | 1.09 | 1.20 |
+| m875 | white | 1.20 | 1.18 | 1.29 | 1.55 |
+| m875 | measured (lag 3) | 1.07 | 1.00 | 1.06 | 1.25 |
+
+The pixel-scale correlation is captured. The excess that remains in 15 px and
+larger apertures comes from structure on larger scales (background residuals,
+faint sources), not from pixel correlation; extending `correlation_max_lag`
+does not remove it.
+
+`empty_aperture_check` places random square apertures on valid sky and
+compares the scatter of their sums (1.4826 × MAD) with the median propagated
+error `sqrt(Σ_ij s_i s_j ρ(i − j))`. Spec7DT FITS files that carry a `NOISECOR`
+HDU (checkpoint science images) restore their ρ when loaded with
+`ImageQuery.queryImages`/`queryAllImages`. Bands with `NCORR*` header cards
+but no stored ρ fall back to white noise with a warning; at registration they
+get the white-noise error factor (a lower bound) and lose their stale cards.

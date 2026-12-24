@@ -1,3 +1,8 @@
+# Defined before the subpackage imports so modules can read it while the
+# package initialises (e.g. checkpoint manifests).
+version = "0.17.0"
+Version = version
+
 from .utils import *
 from .division import *
 from .manipulation import *
@@ -12,6 +17,3 @@ from .handlers.spherex_mosaic_psf import (
     SpherexMosaicPSFSynthesisConfig,
     build_spherex_mosaic_psf_manifest,
 )
-
-version = "0.16.0"
-Version = version

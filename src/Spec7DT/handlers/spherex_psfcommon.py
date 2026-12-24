@@ -7,6 +7,20 @@ This provider renders that pixel response function, validates it against the
 producer's model-achieved ``PSF_GRID`` tiles, and never synthesizes a PSF from
 the pre-homogenization exposures.  All SPHEREx-specific rules live here; the
 safe matcher consumes only the generic ``ResolvedPSF``.
+
+Limitations
+-----------
+The model is the Gaussian core only.  The producer's ePSF stamp
+(``EPSFSTMP = '33x33@5x'``) does not model wings beyond about 3.3 native
+pixels, and ``PSF_GRID`` is model-achieved from that ePSF, so the validation
+below checks consistency with the producer's model inside the ``PSF_GRID``
+tile radius, not the true PSF.  On bright stars the cube holds about
+2.0/1.5/1.1/4.3/4.9/7.2 % (D1-D6) more light within 12 px than this model.
+Data matched to the SPHEREx resolution therefore do not acquire these wings,
+so compact-source colours between SPHEREx and other bands in small apertures
+or bins can be biased by up to these amounts; smooth extended emission is not
+affected.  No wing term is modelled (``wing_light_modeled=False`` in the
+provenance) until the product ships a per-detector wing model.
 """
 
 from __future__ import annotations
@@ -34,6 +48,7 @@ from ..psf.render import (
 
 
 OVERSAMPLE = 5
+PSF_MODEL_SCOPE = "gaussian-core"
 
 
 def spherex_prf(sigma_px, oversample=OVERSAMPLE):
@@ -173,6 +188,17 @@ class SpherexPSFCommonProvider:
                 f"{label}: analytic PRF does not match PSF_GRID: " + "; ".join(failures)
             )
 
+    @staticmethod
+    def _scope_provenance(product_provenance, validation_radius):
+        """What the analytic model covers; see the module 'Limitations'."""
+
+        return {
+            "psf_model_scope": PSF_MODEL_SCOPE,
+            "wing_light_modeled": False,
+            "validation_radius_pixel": float(validation_radius),
+            "epsf_stamp": product_provenance.get("epsf_stamp"),
+        }
+
     def _warn_shadowed_manifest(self, request, config):
         if config.psf_manifest is None:
             return
@@ -249,6 +275,7 @@ class SpherexPSFCommonProvider:
         # The PSF_GRID tiles describe the achieved target PSF, so validate
         # them against the target sigma before any optional broadening.
         grid = self._psf_grid(source_path, grid_hdu, plane)
+        validation_radius = (min(grid.shape[-2:]) - 1) / 2.0
         metrics, tiles_used = self.spatial_metrics(grid, spherex_prf(target_sigma, 1))
         if tiles_used == 0:
             raise ProviderRejected(f"{label}: {grid_hdu} plane {plane} has no usable tiles")
@@ -277,6 +304,7 @@ class SpherexPSFCommonProvider:
                 "psf_mismatch_policy": policy,
                 "oversample": OVERSAMPLE,
                 "pixel_integrated": True,
+                **self._scope_provenance(provenance, validation_radius),
             },
         )
         model.quality.update(metrics)
@@ -289,6 +317,7 @@ class SpherexPSFCommonProvider:
             "psf_grid_tiles": tiles_used,
             "target_sigma_pixel": target_sigma,
             "sigma_pixel": sigma,
+            **self._scope_provenance(provenance, validation_radius),
         }
         if len(self._resolved_cache) >= 512:
             self._resolved_cache.pop(next(iter(self._resolved_cache)))

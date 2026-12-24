@@ -8,6 +8,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 
 from ..handlers.filter_handler import Filters
+from ..noise.correlation import NoiseCorrelation
 from ..handlers.spherex_response import (
     SPHEREX_CALIBRATION_VERSION,
     band_name_for_channel,
@@ -21,8 +22,30 @@ from .reporting import emit_alert, emit_detail
 PSF_COMMON_MODE = "CUBE-COMMON"
 PSF_PLANE_MODE = "CUBE-PLANE"
 PSF_MISMATCH_POLICIES = ("keep", "broaden", "drop")
-# Noise-correlation block sizes written as NCORRF<n> band-header keys.
-NOISE_CORRELATION_BLOCK_SIZES = tuple(range(2, 8))
+# Noise-correlation block sizes written as NCORRF<n> band-header keys.  Lags
+# beyond the stored NOISE_CORR stamp are taken as zero.
+NOISE_CORRELATION_BLOCK_SIZES = tuple(range(2, 17))
+# Largest |rho| allowed on the outermost NOISE_CORR ring before the zero
+# extension used for large blocks is reported as unreliable.
+NOISE_CORRELATION_RING_TOLERANCE = 1e-3
+NOISE_CORRELATION_METHOD = "OS-COVARIANCE"
+MIN_PLANE_QUALITY_VERSION = (6,)
+MIN_PROJECTION_VERSION = 7
+# PROJVER 8 rejects single-pixel negative L2 outliers before the coadd; older
+# products get the producer's interim per-plane "negative hole" mask.
+NEGATIVE_HOLE_FIXED_PROJECTION_VERSION = 8
+NEGATIVE_HOLE_SIGMA = 10.0
+NEGATIVE_HOLE_DILATION = 3
+# SYSCORR grammar of PLQVER 6.x: COMPONENT:SCOPE with these scopes.
+SYS_SCOPES = ("PLANE", "DETECTOR")
+PARTIAL_REJECTION_BIT_NAME = "PARTIAL_REJECTION"
+# Optional PLANE_QUALITY v6 component columns and their band-header keys.
+SYS_COMPONENT_KEYS = {
+    "PLANE": "SPXSYSPL",
+    "DICHROIC": "SPXSYSDI",
+    "PSF": "SPXSYSPS",
+    "CAL": "SPXSYSCA",
+}
 _HOMOGENIZED_REQUIRED_HDUS = (
     "PSF_COVERAGE",
     "FLAGS",
@@ -198,26 +221,38 @@ def spherex_prf(sigma_px: float, oversample: int = 5) -> np.ndarray:
 
 
 def block_correlation_factor(noise_corr: np.ndarray, size: int) -> float:
-    """Var(sum of a size x size block) / (size^2 sigma^2); 1 means uncorrelated."""
+    """Var(sum of a size x size block) / (size^2 sigma^2); 1 means uncorrelated.
+
+    Legacy header value: non-finite lags count as zero and the result is clipped
+    at 1.  Otherwise identical to :meth:`NoiseCorrelation.block_factor`.
+    """
 
     noise_corr = np.asarray(noise_corr, dtype=float)
     if not np.isfinite(noise_corr).any():
         return 1.0
-    center = noise_corr.shape[0] // 2
-    total = 0.0
-    for dy in range(-(size - 1), size):
-        for dx in range(-(size - 1), size):
-            if (
-                abs(dy) <= center
-                and abs(dx) <= center
-                and np.isfinite(noise_corr[center + dy, center + dx])
-            ):
-                total += (
-                    (size - abs(dx))
-                    * (size - abs(dy))
-                    * noise_corr[center + dy, center + dx]
-                )
-    return max(total / size ** 2, 1.0)
+    finite = np.where(np.isfinite(noise_corr), noise_corr, 0.0)
+    return max(NoiseCorrelation(finite).block_factor(size), 1.0)
+
+
+def plane_noise_correlation(noise_corr, source) -> NoiseCorrelation:
+    """NoiseCorrelation of one NOISE_CORR plane (non-finite lags count as zero).
+
+    A plane without a positive finite zero lag cannot be normalised and is
+    treated as white noise, like the legacy all-NaN NCORRF=1 cards.
+    """
+
+    noise_corr = np.asarray(noise_corr, dtype=float)
+    try:
+        return NoiseCorrelation.from_map(
+            np.where(np.isfinite(noise_corr), noise_corr, 0.0), source
+        )
+    except ValueError as exc:
+        emit_alert(
+            f"{source} is unusable ({exc}); the band is treated as uncorrelated",
+            context="SPHEREx import",
+            dedupe_key=("spherex-noise-corr-unusable", source),
+        )
+        return NoiseCorrelation.white()
 
 
 def _finite_or_none(value):
@@ -228,7 +263,7 @@ def _finite_or_none(value):
     return value if np.isfinite(value) else None
 
 
-def _set_header(header, key, value, comment):
+def _set_header(header, key, value, comment=None):
     """Set a card unless its value cannot be represented in a FITS header."""
 
     if isinstance(value, (float, np.floating)):
@@ -239,7 +274,173 @@ def _set_header(header, key, value, comment):
         return
     if isinstance(value, np.generic):
         value = value.item()
-    header[key] = (value, comment)
+    header[key] = value if comment is None else (value, comment)
+
+
+def _header_text(value) -> str | None:
+    text = "" if value is None else str(value).strip()
+    return text or None
+
+
+def parse_version_tuple(value) -> tuple[int, ...] | None:
+    """Parse a product version such as ``'6.1'``, ``'4   '``, ``7`` or ``[6, 1]``.
+
+    Returns a tuple of integers, or ``None`` when the value is missing or not a
+    dotted integer version.
+    """
+
+    if isinstance(value, (list, tuple)):
+        try:
+            parts = tuple(int(part) for part in value)
+        except (TypeError, ValueError):
+            return None
+        return parts or None
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, (int, np.integer)):
+        return (int(value),)
+    if isinstance(value, (float, np.floating)):
+        value = repr(float(value)) if np.isfinite(value) else None
+    match = re.fullmatch(r"[vV]?(\d+(?:\.\d+)*)", _header_text(value) or "")
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def parse_version_int(value) -> int | None:
+    """Major version as an integer (``'7'`` -> 7, ``'6.1'`` -> 6), else ``None``."""
+
+    parts = parse_version_tuple(value)
+    return None if parts is None else parts[0]
+
+
+def parse_syscorr(value) -> dict[str, str]:
+    """Parse ``SYSCORR`` (``'PLANE:PLANE,PSF:DETECTOR,...'``) to ``{component: scope}``."""
+
+    scopes = {}
+    for item in str(value or "").split(","):
+        component, separator, scope = item.partition(":")
+        component, scope = component.strip().upper(), scope.strip().upper()
+        if separator and component and scope:
+            scopes[component] = scope
+    return scopes
+
+
+def parse_extbias(value) -> tuple[float | None, ...]:
+    """Parse ``EXTBIAS`` (per-detector percentages ``'1.9,1.4,...'``) to fractions."""
+
+    if _header_text(value) is None:
+        return ()
+    return tuple(
+        None if (percent := _finite_or_none(item)) is None else percent / 100.0
+        for item in str(value).split(",")
+    )
+
+
+def syscorr_problems(value) -> list[str]:
+    """Entries of a ``SYSCORR`` string outside the PLQVER 6.x grammar.
+
+    Each comma-separated item must be ``COMPONENT:SCOPE`` with a known
+    ``SYS_<COMPONENT>`` column and a scope in :data:`SYS_SCOPES`.
+    """
+
+    problems = []
+    for item in str(value or "").split(","):
+        if not item.strip():
+            continue
+        component, separator, scope = item.partition(":")
+        component, scope = component.strip().upper(), scope.strip().upper()
+        if not separator or component not in SYS_COMPONENT_KEYS or scope not in SYS_SCOPES:
+            problems.append(item.strip())
+    return problems
+
+
+def resolve_error_scale(quality, median=None):
+    """``(scale, source)`` of one plane's ERRSCALE with the producer's fallbacks.
+
+    ``ERRSCALE`` -> ``ERRSCALE_REF`` (detector median over clean planes) ->
+    primary ``ERRSCMED``.  ``(None, None)`` when none is finite and positive;
+    1.0 is never assumed because it is about 15 % low.
+    """
+
+    for source, value in (
+        ("ERRSCALE", quality.get("errscale")),
+        ("ERRSCALE_REF", quality.get("errscale_ref")),
+        ("ERRSCMED", median),
+    ):
+        value = _finite_or_none(value)
+        if value is not None and value > 0:
+            return value, source
+    return None, None
+
+
+def negative_hole_mask(
+    plane,
+    previous,
+    following,
+    error,
+    valid,
+    *,
+    sigma=NEGATIVE_HOLE_SIGMA,
+    dilation=NEGATIVE_HOLE_DILATION,
+):
+    """Producer's interim mask (Q9b) for single-plane negative holes.
+
+    A hole core is a valid pixel below ``-sigma*error`` and ``sigma*error``
+    below the lower of the finite adjacent-plane values (the one existing
+    neighbour at the cube ends; pixels without a finite neighbour are not
+    tested).  Cores are dilated ``dilation`` times in this plane only.
+    Returns ``(mask, core_count)``; ``mask`` is restricted to ``valid``.
+    """
+
+    from scipy.ndimage import binary_dilation
+
+    plane = np.asarray(plane, dtype=float)
+    error = np.asarray(error, dtype=float)
+    neighbours = [np.asarray(item, dtype=float) for item in (previous, following) if item is not None]
+    if not neighbours:
+        return np.zeros(plane.shape, dtype=bool), 0
+    stacked = np.stack(neighbours)
+    finite = np.isfinite(stacked)
+    lowest = np.min(np.where(finite, stacked, np.inf), axis=0)
+    threshold = sigma * error
+    with np.errstate(invalid="ignore"):
+        core = (
+            np.asarray(valid, dtype=bool)
+            & finite.any(axis=0)
+            & np.isfinite(threshold)
+            & (plane < -threshold)
+            & (plane < lowest - threshold)
+        )
+    count = int(np.count_nonzero(core))
+    if count == 0:
+        return core, 0
+    return binary_dilation(core, iterations=int(dilation)) & valid, count
+
+
+def _wing_state(primary):
+    """Per-detector PLQVER 6.2 wing keys as fractions; recorded, never applied."""
+
+    def per_detector(prefix):
+        values = tuple(
+            None if (value := _finite_or_none(primary.get(f"{prefix}{detector}"))) is None
+            else value / 100.0
+            for detector in range(1, 7)
+        )
+        return values if any(value is not None for value in values) else ()
+
+    return {
+        "radius_px": _finite_or_none(primary.get("WINGR")),
+        "fraction": per_detector("WINGF"),
+        "error": per_detector("WINGE"),
+        "beyond": per_detector("WINGX"),
+        # A missing EXTBAPP means "not applied" (producer Q16).
+        "extbias_applied": _header_bool(primary.get("EXTBAPP")),
+    }
+
+
+def _detector_value(values, detector):
+    return values[detector - 1] if 0 < detector <= len(values) else None
 
 
 def _plane_quality_records(hdul, plane_count):
@@ -255,9 +456,21 @@ def _plane_quality_records(hdul, plane_count):
             "planeq": str(row[names["PLANEQ"]]).strip().upper(),
             "qflags": int(row[names["QFLAGS"]]),
             "errscale": _finite_or_none(row[names["ERRSCALE"]]),
+            "errscale_ref": (
+                _finite_or_none(row[names["ERRSCALE_REF"]]) if "ERRSCALE_REF" in names else None
+            ),
             "psfq": str(row[names["PSFQ"]]).strip().upper(),
             "r80_excess": _finite_or_none(row[names["PSF_R80_EXCESS"]]),
             "sys_frac": _finite_or_none(row[names["SYS_FRAC"]]),
+            # None when the optional v6 component column is absent.
+            "sys_components": {
+                component: (
+                    _finite_or_none(row[names[f"SYS_{component}"]])
+                    if f"SYS_{component}" in names
+                    else None
+                )
+                for component in SYS_COMPONENT_KEYS
+            },
         }
     missing_planes = sorted(set(range(plane_count)) - set(records))
     if missing_planes:
@@ -301,6 +514,82 @@ def _reject_mask(hdul, filepath):
     return np.uint64(int(value))
 
 
+def _named_bit(header, name) -> int | None:
+    """Bit number whose ``BIT<n>`` header card equals ``name``, else ``None``."""
+
+    for key, value in header.items():
+        match = re.fullmatch(r"BIT(\d+)", str(key).strip().upper())
+        if match and str(value).strip().upper() == name:
+            return int(match.group(1))
+    return None
+
+
+def _partial_rejection_state(hdul, filepath, mask_partial_rejection):
+    """Return ``(bit, PSF_MASK cube)`` for PARTIAL_REJECTION, or ``(None, None)``."""
+
+    bit = None
+    if "PSF_MASK" in hdul:
+        bit = _named_bit(hdul["PSF_MASK"].header, PARTIAL_REJECTION_BIT_NAME)
+    if bit is None:
+        if mask_partial_rejection:
+            emit_alert(
+                f"SPHEREx cube {filepath} has no PSF_MASK bit named "
+                f"{PARTIAL_REJECTION_BIT_NAME}; mask_partial_rejection masks nothing",
+                context="SPHEREx import",
+                dedupe_key=("spherex-no-partial-rejection", str(filepath)),
+            )
+        return None, None
+    # PSF_MASK is a BZERO-scaled uint16 cube, which cannot be memory-mapped.
+    return bit, fits.getdata(filepath, "PSF_MASK", memmap=False)
+
+
+def _warn_product_versions(filepath, plq_version, proj_version, ncorr_method):
+    name = Path(filepath).name
+    if plq_version is None or plq_version < MIN_PLANE_QUALITY_VERSION:
+        emit_alert(
+            f"{name}: PLANE_QUALITY PLQVER="
+            f"{'.'.join(map(str, plq_version)) if plq_version else 'missing'} < 6 is not "
+            "supported by the SYS error model; SYS_FRAC is used as given but lacks the "
+            "plane-to-plane and calibration terms (about 1-1.5 % too small)",
+            context="SPHEREx import",
+            dedupe_key=("spherex-plqver", str(filepath)),
+        )
+    if proj_version is None or proj_version < MIN_PROJECTION_VERSION:
+        emit_alert(
+            f"{name}: PROJVER={proj_version if proj_version is not None else 'missing'} < 7; "
+            "saturated-star cores may be biased by partially rejected exposures "
+            "and PSF_MASK may lack the PARTIAL_REJECTION bit",
+            context="SPHEREx import",
+            dedupe_key=("spherex-projver", str(filepath)),
+        )
+    if ncorr_method != NOISE_CORRELATION_METHOD:
+        emit_alert(
+            f"{name}: NOISE_CORR NCORRMTH={ncorr_method or 'missing'} is not "
+            f"{NOISE_CORRELATION_METHOD}; it under-predicts pixel correlation, so "
+            "binned errors are about 2 % low",
+            context="SPHEREx import",
+            dedupe_key=("spherex-ncorrmth", str(filepath)),
+        )
+
+
+def _warn_noise_corr_ring(noise_corr, filepath):
+    """Warn when NOISE_CORR is not negligible at its outermost stored lag."""
+
+    lag = noise_corr.shape[-1] // 2
+    ring = np.concatenate([
+        noise_corr[:, 0, :], noise_corr[:, -1, :], noise_corr[:, :, 0], noise_corr[:, :, -1],
+    ], axis=None)
+    ring = np.abs(ring[np.isfinite(ring)])
+    peak = float(ring.max()) if ring.size else 0.0
+    if peak > NOISE_CORRELATION_RING_TOLERANCE and max(NOISE_CORRELATION_BLOCK_SIZES) > lag + 1:
+        emit_alert(
+            f"{Path(filepath).name}: NOISE_CORR reaches |rho|={peak:.2g} at its outermost lag "
+            f"{lag}; NCORRF<n> for n > {lag + 1} assume zero correlation beyond it and may be low",
+            context="SPHEREx import",
+            dedupe_key=("spherex-ncorr-ring", str(filepath)),
+        )
+
+
 def _invalid_pixels(science_plane, coverage_plane, flags_plane, coverage_threshold, reject_mask):
     invalid = ~np.isfinite(science_plane)
     coverage = np.asarray(coverage_plane, dtype=float)
@@ -322,7 +611,7 @@ def _effective_wavelength_summary(hdul, index, valid):
     return float(p50), float(p99 - p1)
 
 
-def _homogenized_header(header, primary_header, quality, target_sigma, noise_corr, wavelength):
+def _homogenized_header(header, primary_header, quality, target_sigma, noise_correlation, wavelength):
     for key in ("PSFMATCH", "PSFMODE"):
         while key in header:
             del header[key]
@@ -335,26 +624,49 @@ def _homogenized_header(header, primary_header, quality, target_sigma, noise_cor
     _set_header(header, "SPXPLQ", quality["planeq"], "SPHEREx plane quality PLANEQ")
     _set_header(header, "SPXQFLG", quality["qflags"], "SPHEREx plane QFLAGS")
     _set_header(header, "SPXSYS", quality["sys_frac"], "Fractional systematic error")
-    _set_header(header, "SPXERRSC", quality["errscale"], "Empirical error scale; not applied")
+    _set_header(header, "SPXERRSC", quality["errscale"], "PLANE_QUALITY ERRSCALE")
     _set_header(header, "SPXPSFQ", quality["psfq"], "SPHEREx plane PSF quality")
     _set_header(header, "SPXR80X", quality["r80_excess"], "Fractional r80 excess over target")
-    for size in NOISE_CORRELATION_BLOCK_SIZES:
-        _set_header(
-            header,
-            f"NCORRF{size}",
-            block_correlation_factor(noise_corr, size),
-            f"Noise variance factor of a {size}x{size} block sum",
-        )
     sampling = sampling_from_header(header)
-    _set_header(
+    noise_correlation.write_header(
         header,
-        "NCORRSC",
         None if sampling is None else float(sampling.equivalent_scale_arcsec),
-        "Pixel scale [arcsec] valid for NCORRF*",
+        sizes=NOISE_CORRELATION_BLOCK_SIZES,
     )
     median, spread = wavelength
     _set_header(header, "SPXLAMEF", median, "Median effective wavelength [um]")
     _set_header(header, "SPXLAMSP", spread, "P1-P99 effective wavelength spread [um]")
+    return header
+
+
+def _error_metadata_header(header, quality, state, extbias, partial_fraction, plane_state=None):
+    """Write the SYS, NOISE_CORR, EXTBIAS/wing, PSF_MASK, ERRSCALE and hole keys."""
+
+    components = quality["sys_components"]
+    for component, key in SYS_COMPONENT_KEYS.items():
+        _set_header(header, key, components[component], f"SYS_{component} fraction")
+    # SYSCORR is long; a comment would be truncated with a VerifyWarning.
+    _set_header(header, "SPXSYSCR", state["syscorr"])
+    _set_header(
+        header, "SPXNCMTH", state["ncorr_method"] or "UNKNOWN", "NOISE_CORR NCORRMTH"
+    )
+    _set_header(header, "SPXEXTB", extbias, "EXTBIAS fraction; recorded, not applied")
+    _set_header(header, "SPXPRJF", partial_fraction, "PARTIAL_REJECTION fraction of valid px")
+    if plane_state is None:
+        return header
+    wing = plane_state["wing"]
+    _set_header(header, "SPXWINGR", state["wing"]["radius_px"], "Wing budget radius [px]")
+    _set_header(header, "SPXWINGF", wing["fraction"], "Wing light frac <WINGR; not applied")
+    _set_header(header, "SPXWINGE", wing["error"], "Wing light frac uncertainty")
+    _set_header(header, "SPXWINGX", wing["beyond"], "Max wing frac beyond WINGR")
+    header["SPXEXTBA"] = (state["wing"]["extbias_applied"], "Product applied EXTBIAS (EXTBAPP)")
+    header["SPXERRSA"] = (plane_state["errscale_applied"], "ERRSCALE applied to error")
+    _set_header(header, "SPXERRSV", plane_state["errscale"], "Error scale used")
+    _set_header(header, "SPXERRSS", plane_state["errscale_source"], "Source of the error scale")
+    holes = plane_state["negative_holes"]
+    if holes is not None:
+        header["SPXHOLEN"] = (holes["cores"], "Negative-hole cores masked (Q9b rule)")
+        _set_header(header, "SPXHOLEF", holes["fraction"], "Negative-hole masked frac of valid px")
     return header
 
 
@@ -386,6 +698,9 @@ class SpherexMosaicImporter:
         channels=None,
         drop_flagged_planes: bool = True,
         psf_mismatch_policy: str = "keep",
+        mask_partial_rejection: bool = False,
+        apply_errscale: bool = True,
+        mask_negative_holes: bool = True,
     ):
         """Load a SPHEREx mosaic cube as 2-D bands.
 
@@ -398,6 +713,23 @@ class SpherexMosaicImporter:
         * ``psf_mismatch_policy`` controls ``PSFQ='MISMATCH'`` planes:
           ``'keep'`` (warn), ``'broaden'`` (the PSF provider widens sigma to
           the measured r80 excess), or ``'drop'``.
+        * ``mask_partial_rejection`` also masks valid pixels whose ``PSF_MASK``
+          bit named ``PARTIAL_REJECTION`` is set.  The flagged fraction is
+          always recorded as ``SPXPRJF``.
+        * ``apply_errscale`` multiplies each plane's ERROR by its
+          ``PLANE_QUALITY`` ``ERRSCALE`` (fallbacks ``ERRSCALE_REF``, then
+          ``ERRSCMED``), as the producer recommends; the SYS components were
+          measured on top of the rescaled error.
+        * ``mask_negative_holes`` masks single-plane negative holes left by
+          unflagged negative L2 outliers with the producer's interim rule
+          (:func:`negative_hole_mask`).  Only ``PROJVER < 8`` products need it;
+          ``PROJVER >= 8`` products are left untouched.
+
+        Product versions are checked and warned about (``PLQVER < 6``,
+        ``PROJVER < 7`` or missing, ``NCORRMTH != 'OS-COVARIANCE'``).  The
+        ``SYS_*`` components, ``SYSCORR``, ``EXTBIAS`` and the PLQVER 6.2 wing
+        keys are recorded in band headers and provenance; ``SYS_*`` is used
+        by the catalogue error model, EXTBIAS and the wing keys are not applied.
 
         Dropped planes and reasons are stored on the returned image set as
         ``_spherex_dropped_planes`` (``{galaxy: [{"plane", "band", "reasons"}]}``).
@@ -446,7 +778,14 @@ class SpherexMosaicImporter:
             homogenized_state = None
             dropped = []
             if homogenized:
-                homogenized_state = self._homogenized_state(hdul, filepath, science.shape)
+                homogenized_state = self._homogenized_state(
+                    hdul,
+                    filepath,
+                    science.shape,
+                    mask_partial_rejection=bool(mask_partial_rejection),
+                    apply_errscale=bool(apply_errscale),
+                    mask_negative_holes=bool(mask_negative_holes),
+                )
                 selected, dropped = self._screen_planes(
                     channels,
                     science,
@@ -511,7 +850,8 @@ class SpherexMosaicImporter:
                     "wl_max_um": channel["wl_max"],
                 }
                 if homogenized:
-                    image, uncertainty, header = self._apply_homogenized_plane(
+                    image, uncertainty, header, plane_state = self._apply_homogenized_plane(
+                        hdul[self.science_extension].data,
                         hdul,
                         index,
                         image,
@@ -531,6 +871,26 @@ class SpherexMosaicImporter:
                         },
                         "psf_mismatch_policy": psf_mismatch_policy,
                         "registration_check": "unresampled",
+                        "plane_quality_version": homogenized_state["plq_version"],
+                        "projection_version": homogenized_state["proj_version"],
+                        "sys_components": dict(quality["sys_components"]),
+                        "sys_correlation": dict(homogenized_state["sys_correlation"]),
+                        "noise_corr_method": homogenized_state["ncorr_method"],
+                        "noise_corr_version": homogenized_state["ncorr_version"],
+                        "sys_correlation_problems": list(homogenized_state["syscorr_problems"]),
+                        "extbias_fraction": plane_state["extbias_fraction"],
+                        "extbias_applied": homogenized_state["wing"]["extbias_applied"],
+                        "wing": {
+                            "radius_px": homogenized_state["wing"]["radius_px"],
+                            **plane_state["wing"],
+                        },
+                        "partial_rejection_fraction": plane_state["partial_rejection_fraction"],
+                        "mask_partial_rejection": homogenized_state["mask_partial_rejection"],
+                        "errscale": plane_state["errscale"],
+                        "errscale_source": plane_state["errscale_source"],
+                        "errscale_applied": plane_state["errscale_applied"],
+                        "negative_holes": plane_state["negative_holes"],
+                        "epsf_stamp": homogenized_state["epsf_stamp"],
                     })
                 image_set.add_array(
                     image,
@@ -560,6 +920,13 @@ class SpherexMosaicImporter:
                         provenance=provenance,
                     ),
                 )
+                if homogenized:
+                    image_set.set_noise_correlation(
+                        resolved_galaxy,
+                        "SPHEREx",
+                        channel["band"],
+                        plane_state["noise_correlation"],
+                    )
         if homogenized:
             image_set._spherex_dropped_planes = {resolved_galaxy: dropped}
             if dropped:
@@ -581,7 +948,16 @@ class SpherexMosaicImporter:
         return image_set
 
     @classmethod
-    def _homogenized_state(cls, hdul, filepath, cube_shape):
+    def _homogenized_state(
+        cls,
+        hdul,
+        filepath,
+        cube_shape,
+        *,
+        mask_partial_rejection=False,
+        apply_errscale=True,
+        mask_negative_holes=True,
+    ):
         missing = [name for name in _HOMOGENIZED_REQUIRED_HDUS if name not in hdul]
         if missing:
             raise ValueError(
@@ -599,13 +975,59 @@ class SpherexMosaicImporter:
         threshold = _finite_or_none(hdul[0].header.get("PSFCOVTH", 0.999))
         if threshold is None:
             threshold = 0.999
+        primary = hdul[0].header
+        quality_header = hdul["PLANE_QUALITY"].header
+        plq_version = parse_version_tuple(quality_header.get("PLQVER", primary.get("PLQVER")))
+        proj_version = parse_version_int(primary.get("PROJVER"))
+        ncorr_method = _header_text(hdul["NOISE_CORR"].header.get("NCORRMTH"))
+        if ncorr_method is not None:
+            ncorr_method = ncorr_method.upper()
+        syscorr = _header_text(quality_header.get("SYSCORR"))
+        quality = _plane_quality_records(hdul, int(cube_shape[0]))
+        target_sigma = _target_sigma_pixel(hdul)
+        # Warn only about cubes that passed the structural checks above.
+        _warn_product_versions(filepath, plq_version, proj_version, ncorr_method)
+        _warn_noise_corr_ring(np.asarray(hdul["NOISE_CORR"].data, dtype=float), filepath)
+        partial_bit, psf_mask = _partial_rejection_state(hdul, filepath, mask_partial_rejection)
+        problems = syscorr_problems(syscorr)
+        if problems:
+            emit_alert(
+                f"{Path(filepath).name}: SYSCORR has entries outside the PLQVER 6.x grammar "
+                f"({', '.join(problems)}); the catalogue error model falls back to a "
+                "plane-diagonal SYS_FRAC",
+                context="SPHEREx import",
+                dedupe_key=("spherex-syscorr", str(filepath)),
+            )
+        hole_fixed = proj_version is not None and proj_version >= NEGATIVE_HOLE_FIXED_PROJECTION_VERSION
+        if mask_negative_holes and hole_fixed:
+            emit_detail(
+                f"{Path(filepath).name}: PROJVER={proj_version} already rejects negative L2 "
+                "outliers; the interim negative-hole mask is not applied"
+            )
+        errscale_median = _finite_or_none(primary.get("ERRSCMED"))
         return {
-            "quality": _plane_quality_records(hdul, int(cube_shape[0])),
-            "target_sigma": _target_sigma_pixel(hdul),
+            "quality": quality,
+            "target_sigma": target_sigma,
             "coverage_threshold": float(threshold),
             "reject_mask": _reject_mask(hdul, filepath),
             # FLAGS is a BZERO-scaled uint32 cube, which cannot be memory-mapped.
             "flags": fits.getdata(filepath, "FLAGS", memmap=False),
+            "plq_version": plq_version,
+            "proj_version": proj_version,
+            "ncorr_method": ncorr_method,
+            "ncorr_version": parse_version_int(primary.get("NCORRVER")),
+            "syscorr": syscorr,
+            "sys_correlation": parse_syscorr(syscorr),
+            "extbias": parse_extbias(primary.get("EXTBIAS", quality_header.get("EXTBIAS"))),
+            "epsf_stamp": _header_text(primary.get("EPSFSTMP")),
+            "partial_rejection_bit": partial_bit,
+            "psf_mask": psf_mask,
+            "mask_partial_rejection": bool(mask_partial_rejection),
+            "syscorr_problems": tuple(problems),
+            "wing": _wing_state(primary),
+            "apply_errscale": bool(apply_errscale),
+            "errscale_median": errscale_median,
+            "mask_negative_holes": bool(mask_negative_holes) and not hole_fixed,
         }
 
     @staticmethod
@@ -665,7 +1087,7 @@ class SpherexMosaicImporter:
         return selected, dropped
 
     @staticmethod
-    def _apply_homogenized_plane(hdul, index, image, uncertainty, header, state):
+    def _apply_homogenized_plane(science, hdul, index, image, uncertainty, header, state):
         invalid = _invalid_pixels(
             image,
             hdul["PSF_COVERAGE"].data[index],
@@ -673,17 +1095,78 @@ class SpherexMosaicImporter:
             state["coverage_threshold"],
             state["reject_mask"],
         )
+        negative_holes = None
+        if state["mask_negative_holes"]:
+            # Adjacent planes of the full cube, including planes dropped later.
+            previous = science[index - 1] if index > 0 else None
+            following = science[index + 1] if index + 1 < science.shape[0] else None
+            valid = ~invalid
+            holes, cores = negative_hole_mask(image, previous, following, uncertainty, valid)
+            valid_count = int(np.count_nonzero(valid))
+            negative_holes = {
+                "cores": cores,
+                "fraction": (int(np.count_nonzero(holes)) / valid_count) if valid_count else None,
+            }
+            invalid |= holes
+        partial_fraction = None
+        if state["psf_mask"] is not None:
+            bit = np.uint64(1) << np.uint64(state["partial_rejection_bit"])
+            partial = (state["psf_mask"][index].astype(np.uint64, copy=False) & bit) != 0
+            valid_count = int(np.count_nonzero(~invalid))
+            if valid_count:
+                partial_fraction = int(np.count_nonzero(partial & ~invalid)) / valid_count
+            if state["mask_partial_rejection"]:
+                invalid |= partial
+        detector = int(header["DETECTOR"])
+        extbias_fraction = _detector_value(state["extbias"], detector)
         image[invalid] = np.nan
         uncertainty[invalid] = np.nan
+        quality = state["quality"][index]
+        errscale, errscale_source = resolve_error_scale(quality, state["errscale_median"])
+        errscale_applied = bool(state["apply_errscale"] and errscale is not None)
+        if state["apply_errscale"] and errscale is None:
+            emit_alert(
+                f"SPHEREx plane {int(index)} has no finite ERRSCALE, ERRSCALE_REF or ERRSCMED; "
+                "its error is not rescaled and is about 15 % low",
+                context="SPHEREx import",
+                dedupe_key=("spherex-no-errscale", int(index), id(state)),
+            )
+        if errscale_applied:
+            uncertainty *= np.float32(errscale)
+        noise_correlation = plane_noise_correlation(
+            hdul["NOISE_CORR"].data[index], f"SPHEREx NOISE_CORR plane {int(index)}"
+        )
         header = _homogenized_header(
             header,
             hdul[0].header,
             state["quality"][index],
             state["target_sigma"],
-            np.asarray(hdul["NOISE_CORR"].data[index], dtype=float),
+            noise_correlation,
             _effective_wavelength_summary(hdul, index, ~invalid),
         )
-        return image, uncertainty, header
+        plane_state = {
+            "extbias_fraction": extbias_fraction,
+            "partial_rejection_fraction": partial_fraction,
+            "noise_correlation": noise_correlation,
+            "errscale": errscale,
+            "errscale_source": errscale_source,
+            "errscale_applied": errscale_applied,
+            "negative_holes": negative_holes,
+            "wing": {
+                "fraction": _detector_value(state["wing"]["fraction"], detector),
+                "error": _detector_value(state["wing"]["error"], detector),
+                "beyond": _detector_value(state["wing"]["beyond"], detector),
+            },
+        }
+        header = _error_metadata_header(
+            header,
+            quality,
+            state,
+            extbias_fraction,
+            partial_fraction,
+            plane_state,
+        )
+        return image, uncertainty, header, plane_state
 
     @classmethod
     def _validate_extensions(cls, hdul, filepath):
@@ -770,4 +1253,13 @@ class SpherexMosaicImporter:
         return specs
 
 
-__all__ = ["SpherexMosaicImporter"]
+__all__ = [
+    "SpherexMosaicImporter",
+    "negative_hole_mask",
+    "parse_extbias",
+    "parse_syscorr",
+    "parse_version_int",
+    "parse_version_tuple",
+    "resolve_error_scale",
+    "syscorr_problems",
+]

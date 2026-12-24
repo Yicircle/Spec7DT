@@ -481,6 +481,7 @@ class Register:
         for registered in registered_targets:
             target = registered.target
             Register._audit_unresampled(image_set, registered)
+            registered = Register._propagate_noise_correlation(image_set, registered)
             image_set.update_data(
                 registered.data,
                 target.galaxy,
@@ -504,6 +505,84 @@ class Register:
                 reporter.advance_target(
                     f"{target.galaxy}/{target.observatory}/{target.band}"
                 )
+
+    # Same-grid tolerance on the output-step matrix (input pixels per output pixel).
+    _SAME_GRID_TOLERANCE = 1.0e-4
+
+    @staticmethod
+    def output_step_matrix(input_header, output_header) -> np.ndarray:
+        """``M``: input-pixel offset ``M @ (dx, dy)`` of an output-pixel step (x first)."""
+        from ..noise.correlation import resample_jacobian
+
+        return resample_jacobian(
+            WCS(input_header, relax=True).celestial,
+            WCS(output_header, relax=True).celestial,
+        )
+
+    @classmethod
+    def _propagate_noise_correlation(cls, image_set, registered):
+        """Carry the band's pixel noise correlation through the SWarp resampling.
+
+        Same pixel grid (integer offsets included): unchanged. Otherwise
+        ``rho', f = rho.resample_block(M, scale_out / scale_in)``; the stored rho and
+        the NCORR cards are rewritten and the registered error map is multiplied by
+        ``f`` (SWarp resamples the error map linearly). A band whose correlation is
+        known only from header cards (no stored rho) gets the white-noise factor, a
+        lower bound on its true error, and its stale NCORR cards are removed.
+        """
+        from ..division.binning import (
+            current_noise_correlation,
+            store_noise_correlation,
+            strip_noise_correlation,
+        )
+        from ..noise.correlation import NoiseCorrelation
+
+        target = registered.target
+        label = f"{target.galaxy}/{target.observatory}/{target.band}"
+        try:
+            matrix = cls.output_step_matrix(target.header, registered.header)
+        except Exception as exc:
+            emit_alert(
+                f"noise correlation not propagated through registration: {exc}",
+                context=label,
+                dedupe_key=("registration-noise-correlation", label),
+            )
+            return registered
+        if np.allclose(matrix, np.eye(2), atol=cls._SAME_GRID_TOLERANCE):
+            return registered
+        correlation = current_noise_correlation(
+            image_set, target.galaxy, target.observatory, target.band, target.header
+        )
+        block = float(np.sqrt(abs(np.linalg.det(matrix))))
+        header = registered.header.copy()
+        if correlation is None:
+            # Only NCORR cards describe the input correlation; its rho is unknown.
+            resampled, error_factor = NoiseCorrelation.white().resample_block(matrix, block)
+            strip_noise_correlation(
+                header, label, "registration resampled a band whose rho is unknown"
+            )
+            emit_alert(
+                "noise correlation known only from NCORR header cards; the registered "
+                f"error map is scaled by the white-noise factor {error_factor:.4g}, "
+                "which under-estimates the error of correlated noise",
+                context=label,
+                dedupe_key=("registration-header-only-ncorr", label),
+            )
+        else:
+            resampled, error_factor = correlation.resample_block(matrix, block)
+            store_noise_correlation(
+                image_set, header, target.galaxy, target.observatory, target.band, resampled
+            )
+        error = registered.error
+        if error is not None and error_factor != 1.0:
+            error = np.asarray(error, dtype=np.float32) * np.float32(error_factor)
+        header["NCORRRF"] = (float(error_factor), "Registration error-map factor applied")
+        emit_detail(
+            f"Registration noise correlation {label}: block={block:.4g}, "
+            f"error factor={error_factor:.4g}, rho "
+            f"{'unknown' if correlation is None else correlation.rho.shape}->{resampled.rho.shape}"
+        )
+        return _RegisteredTarget(target=target, data=registered.data, header=header, error=error)
 
     @staticmethod
     def _audit_unresampled(image_set, registered) -> None:
@@ -582,9 +661,9 @@ class Register:
             emit_alert(
                 "registration resampled a product that must keep its native grid: "
                 + "; ".join(problems)
-                + ". Its PSF and noise-correlation metadata no longer describe the "
-                "registered image; make its field contain every other image and have "
-                "the largest pixel scale.",
+                + ". Its PSF metadata no longer describes the registered image (the "
+                "noise correlation is propagated); make its field contain every other "
+                "image and have the largest pixel scale.",
                 context=label,
                 dedupe_key=("registration-unresampled", label),
             )

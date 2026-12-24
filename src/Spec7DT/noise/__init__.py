@@ -1,0 +1,24 @@
+"""Noise, correlation and systematic-error models shared by the pipeline and the catalogue."""
+
+from .calibration import DEFAULT_CALIBRATION_FLOOR, calibration_floor
+from .config import ErrorModelConfig
+from .correlation import (
+    NoiseCorrelation,
+    empty_aperture_check,
+    estimate_noise_correlation,
+    measure_sky_noise_correlation,
+    region_variance,
+    resample_jacobian,
+)
+
+__all__ = [
+    "DEFAULT_CALIBRATION_FLOOR",
+    "ErrorModelConfig",
+    "NoiseCorrelation",
+    "calibration_floor",
+    "empty_aperture_check",
+    "estimate_noise_correlation",
+    "measure_sky_noise_correlation",
+    "region_variance",
+    "resample_jacobian",
+]

@@ -1,9 +1,78 @@
-import numpy as np
+import math
 import warnings
+from collections.abc import Mapping
+from functools import partial
+
+import numpy as np
 from .utility import Observatories, useful_functions
 
 # Error assigned to pixels without a valid measurement (same as the Gaia-mask fill).
 INVALID_ERROR_FILL = 999.0
+
+# 7DT ADU -> mJy zero-point keys, first header match wins. ZP_TOT is the
+# total-flux (ePSF EE(5")-corrected) zero point; ZP_AUTO the Kron-aperture one.
+DEFAULT_7DT_ZP_KEYS = ("ZP_TOT", "ZP_AUTO")
+# Resumed runs whose checkpoint predates unit_config keep their original key.
+LEGACY_7DT_ZP_KEYS = ("ZP_AUTO",)
+
+
+def normalize_unit_config(unit_config=None, *, default_zp_keys=DEFAULT_7DT_ZP_KEYS):
+    """Canonical ``{"7DT": {"zp_keys": [...]}}`` form of ``execute_pipeline(unit_config=...)``.
+
+    ``unit_config["7DT"]["zp_keys"]`` is the ordered list of header keys tried for
+    the 7DT zero point; a single string is accepted. Missing entries use
+    ``default_zp_keys``.
+    """
+    if unit_config is None:
+        unit_config = {}
+    if not isinstance(unit_config, Mapping):
+        raise TypeError("unit_config must be a mapping like {'7DT': {'zp_keys': [...]}}")
+    seven_dt = {}
+    for key, value in unit_config.items():
+        if Observatories.normalize_name(key) == "7DT":
+            if not isinstance(value, Mapping):
+                raise TypeError("unit_config['7DT'] must be a mapping")
+            seven_dt = dict(value)
+        else:
+            raise ValueError(f"unit_config: unsupported observatory {key!r} (only '7DT')")
+    unknown = set(seven_dt) - {"zp_keys"}
+    if unknown:
+        raise ValueError(f"unit_config['7DT']: unknown option(s) {sorted(unknown)}")
+    keys = seven_dt.get("zp_keys", default_zp_keys)
+    if isinstance(keys, str):
+        keys = (keys,)
+    keys = [str(key).strip().upper() for key in keys]
+    if not keys or any(not key for key in keys):
+        raise ValueError("unit_config['7DT']['zp_keys'] must be a non-empty list of header keys")
+    return {"7DT": {"zp_keys": keys}}
+
+
+def select_zero_point(header, zp_keys=DEFAULT_7DT_ZP_KEYS):
+    """``(key, value)`` of the first ``zp_keys`` entry present in ``header`` with a finite value."""
+    if isinstance(zp_keys, str):
+        zp_keys = (zp_keys,)
+    for key in zp_keys:
+        try:
+            value = header[key]
+        except (KeyError, TypeError):
+            continue
+        try:
+            finite = math.isfinite(float(value))
+        except (TypeError, ValueError):
+            finite = False
+        if finite:
+            return key, value
+    raise KeyError(f"Zero Point value is not found; looked for {list(zp_keys)}.")
+
+
+def zero_point_error(header, zp_key):
+    """``(key, value)`` of the error card matching ``zp_key`` (``E<zp_key>``), value ``None`` if absent."""
+    error_key = f"E{zp_key}"
+    try:
+        value = float(header[error_key])
+    except (KeyError, TypeError, ValueError):
+        return error_key, None
+    return error_key, (value if math.isfinite(value) else None)
 
 class conversion:
     def __init__(self):
@@ -26,7 +95,7 @@ class conversion:
             "UKIRT": {"Y", "J", "H", "K"},
         }
     
-    def unitConvertor(self, image_data, header, error_data, galaxy_name, observatory, band, image_set, filter_config=None):
+    def unitConvertor(self, image_data, header, error_data, galaxy_name, observatory, band, image_set, filter_config=None, unit_config=None):
         """
         Convert image data to consistent flux units based on observatory and band.
         
@@ -42,7 +111,11 @@ class conversion:
             Observatory name (key in obs_match)
         band : str
             Filter/band name
-            
+        unit_config : dict, optional
+            ``{"7DT": {"zp_keys": [...]}}``; 7DT zero-point keys in priority order
+            (default ``DEFAULT_7DT_ZP_KEYS``). The key and value used are written to
+            the output header as ``ZPKEY``/``ZPUSED`` (and ``EZPKEY``/``EZPUSED``).
+
         Returns:
         --------
         array-like
@@ -73,7 +146,23 @@ class conversion:
         
         # Get the conversion function
         conversion_func = self.obs_match[conversion_observatory]
-        
+        zero_point_cards = {}
+        if conversion_observatory == "7DT":
+            zp_keys = normalize_unit_config(unit_config)["7DT"]["zp_keys"]
+            zp_key, zp_value = select_zero_point(header, zp_keys)
+            ezp_key, ezp_value = zero_point_error(header, zp_key)
+            # Both maps use the same selected key.
+            conversion_func = partial(self.SDT, zp_keys=(zp_key,))
+            zero_point_cards = {
+                "ZPKEY": (zp_key, "Spec7DT: header ZP key used for 7DT ADU->mJy"),
+                "ZPUSED": (float(zp_value), "[mag] Spec7DT: AB zero point used"),
+            }
+            # EZPKEY always names the matching error card, so the calibration floor
+            # never falls back to another zero point's error.
+            zero_point_cards["EZPKEY"] = (ezp_key, "Spec7DT: error key of ZPKEY")
+            if ezp_value is not None:
+                zero_point_cards["EZPUSED"] = (ezp_value, "[mag] Spec7DT: error of ZPUSED")
+
         try:
             # All functions now have standardized signature
             convert_im, convert_err = conversion_func(image_data, header, band), conversion_func(error_data, header, band)
@@ -88,6 +177,8 @@ class conversion:
             image_set.update_error(convert_err.astype(np.float32), galaxy_name, observatory, band)
             updated_header = header.copy()
             updated_header["BUNIT"] = ("mJy", "Spec7DT flux density unit")
+            for card_key, card in zero_point_cards.items():
+                updated_header[card_key] = card
             update_header = getattr(image_set, "update_header", None)
             if callable(update_header):
                 update_header(updated_header, galaxy_name, observatory, band)
@@ -122,11 +213,8 @@ class conversion:
     def SDSS(self, image_data, header=None, band=None):  # nmgy
         return np.array(image_data) * 3.631 * 10 ** (-3)
     
-    def SDT(self, image_data, header, band=None):  # ADU
-        try:
-            ZP = header['ZP_AUTO']
-        except KeyError:
-            raise KeyError("Zero Point value is not found.")
+    def SDT(self, image_data, header, band=None, zp_keys=DEFAULT_7DT_ZP_KEYS):  # ADU
+        _, ZP = select_zero_point(header, zp_keys)
         flux = image_data * 10 ** (-0.4 * (ZP - 8.90)) * 1e3
         return flux
 

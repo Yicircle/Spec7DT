@@ -7,7 +7,7 @@ written with ``include_drill_metadata=True``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -20,7 +20,12 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 
-from .utils.file_generator import galaxy_filter_columns
+from .utils.file_generator import (
+    ERROR_MODEL_EXTNAME_SUFFIX,
+    catalog_error_model,
+    galaxy_filter_columns,
+    read_catalog_error_model,
+)
 
 
 _PIXEL_ID_PATTERN = re.compile(r"^(?P<galaxy>.+)_(?P<pixel>\d+)$")
@@ -50,6 +55,8 @@ class BandInfo:
     mean_wavelength: float | None = None
     fwhm: float | None = None
     unit: str | None = None
+    # Fractional systematic error sqrt(f_sys_plane^2 + f_sys_group^2) of the band.
+    sys_fraction: float = 0.0
 
     @property
     def key(self) -> tuple[str, str]:
@@ -111,6 +118,7 @@ class SedDrillSession:
         catalog_data: pd.DataFrame | None = None,
         invalid_values: Iterable[float] = _DEFAULT_INVALID_VALUES,
         source: str = "image_set",
+        errors_include_systematic: bool = False,
     ):
         self.galaxy = str(galaxy)
         self.bands = tuple(bands)
@@ -119,6 +127,8 @@ class SedDrillSession:
 
         self.shape = self._validate_shape(shape)
         self.source = str(source)
+        # Image-set error maps are statistical; catalogue errors are stat (+) sys.
+        self.errors_include_systematic = bool(errors_include_systematic)
         self.invalid_values = tuple(float(value) for value in invalid_values)
         self._images = dict(images or {})
         self._errors = dict(errors or {})
@@ -154,6 +164,7 @@ class SedDrillSession:
 
         catalog_frame = getattr(image_set, "last_catalog", None)
         catalog_type = getattr(catalog_frame, "catalog_type", None)
+        fractions = cls._systematic_fractions(catalog_error_model(catalog_frame), galaxy)
         mapped_columns: dict[tuple[str, str], tuple[str, str]] = {}
         if catalog_type:
             for observatory, band, flux_column, error_column in galaxy_filter_columns(
@@ -250,7 +261,7 @@ class SedDrillSession:
             reference_key=reference_key,
         )
         cls._warn_if_psf_status_unknown(image_set, galaxy)
-        ordered = cls._sort_bands(band_info)
+        ordered = cls._sort_bands(cls._with_fractions(band_info, fractions))
         return cls(
             galaxy=galaxy,
             bands=ordered,
@@ -283,10 +294,12 @@ class SedDrillSession:
 
         if catalog_path.suffix.lower() in {".fits", ".fit", ".fts"}:
             metadata, catalog_data = cls._read_fits_catalog(catalog_path, galaxy)
+            error_model = read_catalog_error_model(catalog_path)
         else:
             metadata, catalog_data = cls._read_ascii_catalog(
                 catalog_path, galaxy, metadata_path
             )
+            error_model = metadata.get("error_model")
 
         selected_galaxy = str(metadata["galaxy"])
         shape_values = metadata.get("shape")
@@ -297,14 +310,16 @@ class SedDrillSession:
         bands = [cls._band_info_from_metadata(item, metadata.get("flux_unit")) for item in metadata.get("filters", [])]
         if not bands:
             raise ValueError("Drilling metadata contains no filter definitions.")
+        fractions = cls._systematic_fractions(error_model, selected_galaxy)
         return cls(
             galaxy=selected_galaxy,
-            bands=cls._sort_bands(bands),
+            bands=cls._sort_bands(cls._with_fractions(bands, fractions)),
             shape=(int(shape_values[0]), int(shape_values[1])),
             reference_header=header,
             catalog_data=catalog_data,
             invalid_values=metadata.get("invalid_values", _DEFAULT_INVALID_VALUES),
             source="catalog",
+            errors_include_systematic=bool(fractions),
         )
 
     @property
@@ -388,18 +403,32 @@ class SedDrillSession:
         """Clear all selected pixels while keeping the current filter."""
         self._selections.clear()
 
-    def spectrum_for_selection(self, selection: PixelSelection | int) -> PixelSpectrum:
-        """Extract raw flux/error samples and validity flags for one pixel."""
+    def spectrum_for_selection(
+        self,
+        selection: PixelSelection | int,
+        *,
+        error: str = "total",
+    ) -> PixelSpectrum:
+        """Extract flux/error samples and validity flags for one pixel.
+
+        ``error='total'`` returns the statistical error combined with the band's
+        fractional systematic error (the catalogue ``_err``); ``error='stat'``
+        returns the statistical error only. Both are equal for bands without a
+        known systematic fraction.
+        """
+        if error not in {"total", "stat"}:
+            raise ValueError("error must be 'total' or 'stat'.")
         resolved = self._resolve_selection(selection)
         flux = np.empty(len(self.bands), dtype=float)
-        error = np.empty(len(self.bands), dtype=float)
+        raw_error = np.empty(len(self.bands), dtype=float)
         for index, info in enumerate(self.bands):
             image = self.image_for_band(info)
             uncertainty = self.error_for_band(info)
             flux[index] = float(image[resolved.y, resolved.x])
-            error[index] = (
+            raw_error[index] = (
                 np.nan if uncertainty is None else float(uncertainty[resolved.y, resolved.x])
             )
+        error = self._error_kind(flux, raw_error, error)
         invalid = np.asarray(self.invalid_values, dtype=float)
         valid_flux = np.isfinite(flux) & ~np.isin(flux, invalid)
         valid_error = np.isfinite(error) & (error >= 0) & ~np.isin(error, invalid)
@@ -411,15 +440,17 @@ class SedDrillSession:
         *,
         mode: str = "absolute",
     ) -> PixelSpectrum:
-        """Return an absolute or first-selection-relative spectrum."""
-        spectrum = self.spectrum_for_selection(selection)
+        """Return an absolute (total errors) or first-selection-relative spectrum."""
         if mode == "absolute":
-            return spectrum
+            return self.spectrum_for_selection(selection)
         if mode != "ratio":
             raise ValueError("mode must be 'absolute' or 'ratio'.")
         reference = self.reference_selection
         if reference is None:
             raise ValueError("Select a reference pixel before requesting a ratio.")
+        # A band's systematic error scales every pixel alike and cancels in a
+        # pixel-to-pixel ratio, so ratios propagate statistical errors only.
+        spectrum = self.spectrum_for_selection(selection, error="stat")
         if spectrum.selection.selection_id == reference.selection_id:
             flux = np.where(spectrum.valid_flux, 1.0, np.nan)
             error = np.where(spectrum.valid_flux, 0.0, np.nan)
@@ -432,7 +463,7 @@ class SedDrillSession:
                 np.isfinite(error),
             )
 
-        reference_spectrum = self.spectrum_for_selection(reference)
+        reference_spectrum = self.spectrum_for_selection(reference, error="stat")
         denominator = reference_spectrum.flux
         valid_flux = (
             spectrum.valid_flux
@@ -457,6 +488,43 @@ class SedDrillSession:
     def comparison_spectra(self, *, mode: str = "absolute") -> tuple[PixelSpectrum, ...]:
         """Return spectra for all current selections in display order."""
         return tuple(self.comparison_spectrum(item, mode=mode) for item in self._selections)
+
+    def _error_kind(self, flux: np.ndarray, raw_error: np.ndarray, kind: str) -> np.ndarray:
+        fractions = np.asarray([info.sys_fraction for info in self.bands], dtype=float)
+        if not np.any(fractions > 0):
+            return raw_error
+        invalid = np.asarray(self.invalid_values, dtype=float)
+        usable = (
+            np.isfinite(flux) & np.isfinite(raw_error) & (fractions > 0)
+            & ~np.isin(flux, invalid) & ~np.isin(raw_error, invalid)
+        )
+        systematic = fractions * np.abs(flux)
+        result = raw_error.copy()
+        if self.errors_include_systematic and kind == "stat":
+            result[usable] = np.sqrt(np.maximum(
+                raw_error[usable] ** 2 - systematic[usable] ** 2, 0.0
+            ))
+        elif not self.errors_include_systematic and kind == "total":
+            result[usable] = np.hypot(raw_error[usable], systematic[usable])
+        return result
+
+    @staticmethod
+    def _systematic_fractions(error_model: Mapping[str, Any] | None, galaxy: str) -> dict[str, float]:
+        """``{flux_column: sqrt(f_plane^2 + f_group^2)}`` from catalogue error-model metadata."""
+        bands = ((error_model or {}).get("galaxies", {}).get(str(galaxy)) or {}).get("bands", {})
+        fractions = {}
+        for flux_column, band_model in bands.items():
+            plane = float(band_model.get("f_sys_plane") or 0.0)
+            group = float(band_model.get("f_sys_group") or 0.0)
+            fractions[str(flux_column)] = float(np.hypot(plane, group))
+        return fractions
+
+    @staticmethod
+    def _with_fractions(bands: Iterable[BandInfo], fractions: Mapping[str, float]) -> list[BandInfo]:
+        return [
+            replace(info, sys_fraction=fractions.get(str(info.flux_column), 0.0))
+            for info in bands
+        ]
 
     def _catalog_maps_for_band(self, info: BandInfo) -> tuple[np.ndarray, np.ndarray]:
         if info.key in self._catalog_cache:
@@ -692,6 +760,8 @@ class SedDrillSession:
                 if not isinstance(hdu, fits.BinTableHDU):
                     continue
                 if str(hdu.name).upper() in {"DRILLMETA", "DRILLFILTERS"}:
+                    continue
+                if str(hdu.name).upper().endswith(ERROR_MODEL_EXTNAME_SUFFIX):
                     continue
                 if str(hdu.header.get("GALAXY", "")) != selected_galaxy:
                     continue

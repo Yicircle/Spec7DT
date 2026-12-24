@@ -10,7 +10,9 @@ from photutils.segmentation import detect_sources
 from scipy.ndimage import binary_dilation
 
 from ..core import AnalysisProduct
-from ..utils.reporting import emit_detail
+from ..noise.config import ErrorModelConfig
+from ..noise.poisson import add_poisson_term
+from ..utils.reporting import emit_alert, emit_detail
 from ..utils.utility import useful_functions
 
 
@@ -23,6 +25,7 @@ _MIN_VALIDATION_CELLS = 16
 _SOURCE_SIGMA = 2.5
 _SOURCE_DILATION = 3
 _RESIDUAL_TARGET_SCALE = 1.25
+_MODES = {"auto", "constant", "legacy"}
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,11 @@ class BackgroundConfig:
     ``mode='auto'`` selects the simplest model that leaves an acceptably flat
     source-masked sky. The numerical search settings are deliberately private,
     so the common pipeline path requires no background tuning.
+
+    Mode precedence for one image: an explicit ``mode_by_observatory`` entry,
+    then ``psf_homogenized_spherex_mode`` when the global mode is ``'auto'`` and
+    the image is a PSF-homogenised SPHEREx coadd (``None`` disables this rule),
+    then the global ``mode``.
     """
 
     error_mode: Literal["local_rms", "global_rms"] = "local_rms"
@@ -41,6 +49,9 @@ class BackgroundConfig:
     # Per-observatory override of ``mode``, e.g. {"SPHEREx": "constant"} for
     # zodi-subtracted cubes that need only a constant residual offset removed.
     mode_by_observatory: Mapping[str, str] = field(default_factory=dict)
+    # Zodi-subtracted, PSF-homogenised SPHEREx cubes need only a constant
+    # offset removed; ``None`` restores the 0.16 behaviour (global mode).
+    psf_homogenized_spherex_mode: Literal["constant", "auto"] | None = "constant"
 
     @classmethod
     def from_value(cls, value=None):
@@ -57,8 +68,10 @@ class BackgroundConfig:
             raise ValueError("error_mode must be 'local_rms' or 'global_rms'")
         if self.fallback not in {"global_rms", "error"}:
             raise ValueError("fallback must be 'global_rms' or 'error'")
-        if self.mode not in {"auto", "constant", "legacy"}:
+        if self.mode not in _MODES:
             raise ValueError("mode must be 'auto', 'constant', or 'legacy'")
+        if self.psf_homogenized_spherex_mode not in {"constant", "auto", None}:
+            raise ValueError("psf_homogenized_spherex_mode must be 'constant', 'auto', or None")
         if not isinstance(self.post_residual, bool):
             raise TypeError("post_residual must be bool")
         overrides = self.mode_by_observatory
@@ -68,7 +81,7 @@ class BackgroundConfig:
             raise TypeError("mode_by_observatory must be a mapping of observatory to mode")
         normalized = {}
         for observatory, mode in overrides.items():
-            if mode not in {"auto", "constant", "legacy"}:
+            if mode not in _MODES:
                 raise ValueError(
                     f"mode_by_observatory[{observatory!r}] must be 'auto', 'constant', or 'legacy'"
                 )
@@ -82,12 +95,18 @@ class BackgroundConfig:
             {name: mode for name, mode in normalized.values()},
         )
 
-    def mode_for(self, observatory):
-        """Return the background mode for one observatory."""
+    def mode_for(self, observatory, *, psf_homogenized_spherex=False):
+        """Return the background mode for one observatory (see class docstring)."""
         key = str(observatory).strip().casefold()
         for name, mode in self.mode_by_observatory.items():
             if name.strip().casefold() == key:
                 return mode
+        if (
+            psf_homogenized_spherex
+            and self.mode == "auto"
+            and self.psf_homogenized_spherex_mode is not None
+        ):
+            return self.psf_homogenized_spherex_mode
         return self.mode
 
     @property
@@ -97,10 +116,42 @@ class BackgroundConfig:
             mode == "legacy" for mode in self.mode_by_observatory.values()
         )
 
-    def for_observatory(self, observatory):
+    def for_observatory(self, observatory, *, psf_homogenized_spherex=False):
         """Return this configuration with ``mode`` resolved for one observatory."""
-        mode = self.mode_for(observatory)
+        mode = self.mode_for(observatory, psf_homogenized_spherex=psf_homogenized_spherex)
         return self if mode == self.mode else replace(self, mode=mode)
+
+
+def is_psf_homogenized_spherex(image_set, galaxy_name, observatory, band, header=None):
+    """True when the image is a PSF-homogenised SPHEREx coadd.
+
+    Uses the product metadata recorded by the SPHEREx importer and falls back
+    to the ``SPXPSFH`` header card (e.g. images restored without metadata).
+    """
+    try:
+        product = image_set.product_metadata[galaxy_name][observatory][band]
+    except (AttributeError, KeyError, TypeError):
+        product = None
+    if product is not None and (
+        str(getattr(product, "facility", None) or "").casefold() == "spherex"
+        and getattr(product, "product_kind", None) == "coadd"
+        and bool(dict(getattr(product, "provenance", None) or {}).get("psf_homogenized"))
+    ):
+        return True
+    header = _current_header(image_set, header, galaxy_name, observatory, band)
+    try:
+        return bool(header is not None and header.get("SPXPSFH", False))
+    except AttributeError:
+        return False
+
+
+def _resolved_config(background_config, image_set, galaxy_name, observatory, band, header):
+    return BackgroundConfig.from_value(background_config).for_observatory(
+        observatory,
+        psf_homogenized_spherex=is_psf_homogenized_spherex(
+            image_set, galaxy_name, observatory, band, header
+        ),
+    )
 
 
 class _BackgroundEstimate:
@@ -851,6 +902,126 @@ def _update_error(image_set, error, galaxy_name, observatory, band, source):
         image_set.update_error(error, galaxy_name, observatory, band)
 
 
+def _current_header(image_set, header, galaxy_name, observatory, band):
+    try:
+        current = image_set.header[galaxy_name][observatory][band]
+    except (AttributeError, KeyError, TypeError):
+        current = None
+    return header if current is None else current
+
+
+def _write_header_cards(image_set, header, galaxy_name, observatory, band, cards):
+    updater = getattr(image_set, "update_header", None)
+    header = _current_header(image_set, header, galaxy_name, observatory, band)
+    if not cards or not callable(updater) or header is None:
+        return
+    updated = header.copy()
+    for key, card in cards.items():
+        updated[key] = card
+    updater(updated, galaxy_name, observatory, band)
+
+
+def _poisson_error(
+    image_set,
+    error,
+    signal,
+    header,
+    galaxy_name,
+    observatory,
+    band,
+    coverage_mask,
+    error_model_config,
+):
+    """Add the source Poisson term to an estimated error map (design section 5).
+
+    ``signal`` is a callable returning the background-subtracted data in native
+    units, so disabled observatories never pay for building it.
+    """
+    config = ErrorModelConfig.from_value(error_model_config)
+    if not config.poisson_enabled(observatory):
+        return error, {}
+    header = _current_header(image_set, header, galaxy_name, observatory, band)
+    error, cards = add_poisson_term(
+        error,
+        signal(),
+        header,
+        observatory,
+        config,
+        invalid=coverage_mask,
+    )
+    _write_header_cards(image_set, header, galaxy_name, observatory, band, cards)
+    return error, cards
+
+
+def _measure_native_correlation(
+    image_set,
+    signal,
+    header,
+    galaxy_name,
+    observatory,
+    band,
+    coverage_mask,
+    error_model_config,
+):
+    """Measure and store the native pixel correlation of a resampled coadd.
+
+    Runs only for observatories enabled by ``error_model_config.measure_correlation``
+    and only when the band carries no correlation yet (no stored rho, no NCORR
+    cards), so product-supplied correlations such as SPHEREx NOISE_CORR win.
+    ``signal`` is a callable returning the background-subtracted data.
+    """
+    config = ErrorModelConfig.from_value(error_model_config)
+    if not config.measure_correlation_enabled(observatory):
+        return None
+    from ..division.binning import (
+        noise_correlation_keys,
+        store_noise_correlation,
+        stored_noise_correlation,
+    )
+    from ..noise.correlation import measure_sky_noise_correlation
+
+    target = f"{galaxy_name}/{observatory}/{band}"
+    current = _current_header(image_set, header, galaxy_name, observatory, band)
+    if stored_noise_correlation(image_set, galaxy_name, observatory, band) is not None:
+        return None
+    if current is not None and noise_correlation_keys(current):
+        return None
+    try:
+        correlation, info = measure_sky_noise_correlation(
+            signal(), coverage_mask, max_lag=config.correlation_max_lag
+        )
+    except ValueError as exc:
+        emit_alert(
+            f"native noise correlation not measured ({exc}); white noise is assumed, "
+            "so aperture and binned errors of this band may be too small",
+            context=target,
+        )
+        return None
+    updated = current.copy() if current is not None else None
+    if updated is None:
+        setter = getattr(image_set, "set_noise_correlation", None)
+        if not callable(setter):
+            return None
+        setter(galaxy_name, observatory, band, correlation)
+    else:
+        store_noise_correlation(
+            image_set, updated, galaxy_name, observatory, band, correlation
+        )
+        updated["RHOSRC"] = (
+            f"SKY-L{info['max_lag']}",
+            "Native noise correlation measured on sky",
+        )
+        updater = getattr(image_set, "update_header", None)
+        if callable(updater):
+            updater(updated, galaxy_name, observatory, band)
+    emit_detail(
+        f"Noise correlation {target}: measured on {info['tiles']} sky tiles, "
+        f"max_lag={info['max_lag']}, sum(rho)={correlation.total():.3f}, "
+        f"NCORRF3={correlation.block_factor(3):.3f}"
+    )
+    return correlation
+
+
 def _update_background_header(
     image_set,
     header,
@@ -868,6 +1039,11 @@ def _update_background_header(
     prefix = "RB" if residual else "BK"
     algorithm = str(diagnostics.get("algorithm", "unknown")).upper()[:8]
     updated[f"{prefix}GALG"] = (algorithm, "Spec7DT background algorithm")
+    if diagnostics.get("mode") is not None:
+        updated[f"{prefix}GMODE"] = (
+            str(diagnostics["mode"]).upper()[:8],
+            "Resolved Spec7DT background mode",
+        )
     updated[f"{prefix}GSKY"] = (
         float(diagnostics.get("sky_fraction", np.nan)),
         "Usable sky fraction",
@@ -920,12 +1096,20 @@ def estimateMissingError(
     observatory,
     band,
     background_config=None,
+    header=None,
+    error_model_config=None,
 ):
-    """Estimate a missing 1-sigma error map without subtracting the background."""
+    """Estimate a missing 1-sigma error map without subtracting the background.
+
+    The sky RMS map gains a source Poisson term where ``error_model_config``
+    enables it for this observatory and a gain is known (design section 5).
+    """
     if _error_source(image_set, error_data, galaxy_name, observatory, band) != "missing":
         return
 
-    config = BackgroundConfig.from_value(background_config).for_observatory(observatory)
+    config = _resolved_config(
+        background_config, image_set, galaxy_name, observatory, band, header
+    )
     target = _target_path(image_set, galaxy_name, observatory, band)
     coverage_mask = _coverage_mask(image_data)
     model_start = perf_counter()
@@ -954,11 +1138,41 @@ def estimateMissingError(
         error = np.full(np.shape(image_data), rms_value, dtype=np.float32)
         error[coverage_mask] = 0.0
         source = "global_rms"
+
+    def signal():
+        image = np.asarray(image_data, dtype=np.float32)
+        if background is not None:
+            return image - np.asarray(background.background, dtype=np.float32)
+        level, _ = _robust_location_scale(image[~coverage_mask])
+        return image - np.float32(level)
+
+    error, cards = _poisson_error(
+        image_set,
+        error,
+        signal,
+        header,
+        galaxy_name,
+        observatory,
+        band,
+        coverage_mask,
+        error_model_config,
+    )
     _update_error(image_set, error, galaxy_name, observatory, band, source)
+    _measure_native_correlation(
+        image_set,
+        signal,
+        header,
+        galaxy_name,
+        observatory,
+        band,
+        coverage_mask,
+        error_model_config,
+    )
     rms_elapsed = perf_counter() - rms_start
     emit_detail(
         f"Background error {galaxy_name}/{observatory}/{band}: "
-        f"model={model_elapsed:.3f}s, rms={rms_elapsed:.3f}s, source={source}"
+        f"model={model_elapsed:.3f}s, rms={rms_elapsed:.3f}s, source={source}, "
+        f"poisson={'GAINEFF=%.4g' % cards['GAINEFF'][0] if cards else 'off'}"
     )
 
 
@@ -971,9 +1185,16 @@ def backgroundSubtraction(
     header=None,
     error_data=None,
     background_config=None,
+    error_model_config=None,
 ):
-    """Subtract an automatically selected source-masked background model."""
-    config = BackgroundConfig.from_value(background_config).for_observatory(observatory)
+    """Subtract an automatically selected source-masked background model.
+
+    A missing error map is estimated from the sky RMS plus, where enabled, the
+    source Poisson term of the background-subtracted data (design section 5).
+    """
+    config = _resolved_config(
+        background_config, image_set, galaxy_name, observatory, band, header
+    )
     target = _target_path(image_set, galaxy_name, observatory, band)
     coverage_mask = _coverage_mask(image_data)
 
@@ -997,6 +1218,7 @@ def backgroundSubtraction(
     subtraction_elapsed = perf_counter() - subtraction_start
 
     rms_elapsed = 0.0
+    poisson_cards = {}
     source = _error_source(image_set, error_data, galaxy_name, observatory, band)
     if source == "missing":
         rms_start = perf_counter()
@@ -1006,6 +1228,17 @@ def backgroundSubtraction(
             coverage_mask,
             target,
             config,
+        )
+        estimated_error, poisson_cards = _poisson_error(
+            image_set,
+            estimated_error,
+            lambda: subtracted,
+            header,
+            galaxy_name,
+            observatory,
+            band,
+            coverage_mask,
+            error_model_config,
         )
         _update_error(
             image_set,
@@ -1017,11 +1250,25 @@ def backgroundSubtraction(
         )
         rms_elapsed = perf_counter() - rms_start
 
+    _measure_native_correlation(
+        image_set,
+        lambda: subtracted,
+        header,
+        galaxy_name,
+        observatory,
+        band,
+        coverage_mask,
+        error_model_config,
+    )
+
     diagnostics = dict(background.diagnostics)
+    diagnostics["mode"] = config.mode
+    if poisson_cards:
+        diagnostics["poisson_gain"] = float(poisson_cards["GAINEFF"][0])
     if config.mode != "legacy":
         _update_background_header(
             image_set,
-            header,
+            _current_header(image_set, header, galaxy_name, observatory, band),
             galaxy_name,
             observatory,
             band,
@@ -1093,10 +1340,15 @@ def residualBackgroundSubtraction(image_set, background_config=None):
         common_geometry = np.nanmedian(np.vstack(valid_geometries), axis=0)
 
         for observatory, bands in observatories.items():
-            observatory_mode = config.mode_for(observatory)
-            if observatory_mode == "legacy":
-                continue
             for band, image_data in bands.items():
+                observatory_mode = config.mode_for(
+                    observatory,
+                    psf_homogenized_spherex=is_psf_homogenized_spherex(
+                        image_set, galaxy, observatory, band
+                    ),
+                )
+                if observatory_mode == "legacy":
+                    continue
                 target = _target_name(galaxy, observatory, band)
                 image = np.asarray(image_data)
                 coverage_mask = _coverage_mask(image)
@@ -1132,6 +1384,7 @@ def residualBackgroundSubtraction(image_set, background_config=None):
                 selected_background = constant
                 diagnostics = {
                     "algorithm": "constant",
+                    "mode": observatory_mode,
                     "value": float(value),
                     "coefficients": (float(value), 0.0, 0.0),
                     "sky_fraction": float(sky_fraction),

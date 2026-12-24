@@ -6,7 +6,6 @@ import shutil
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,13 +17,16 @@ from astropy.table import Table
 
 
 CHECKPOINT_SCHEMA_VERSION = 3
+# Extra image HDU of a band's science FITS holding its pixel noise correlation.
+NOISE_CORRELATION_EXTNAME = "NOISECOR"
 
 
 def _package_version():
-    try:
-        return version("Spec7DT")
-    except PackageNotFoundError:
-        return "0.14.0"
+    # The source tree is authoritative; installed distribution metadata can be
+    # stale (e.g. an old egg-info on the path).
+    from .. import version
+
+    return version
 
 
 def _safe_component(value):
@@ -180,6 +182,23 @@ def _rewrite_paths(value, replacements):
         rewritten = destination / relative
         return rewritten if isinstance(value, Path) else str(rewritten)
     return value
+
+
+def _noise_correlation_hdu(correlation):
+    hdu = fits.ImageHDU(np.asarray(correlation.rho, dtype=np.float64), name=NOISE_CORRELATION_EXTNAME)
+    hdu.header["NCSRC"] = (str(correlation.source), "Noise-correlation provenance")
+    return hdu
+
+
+def _read_noise_correlation(path):
+    """NoiseCorrelation stored in a checkpoint science FITS, or ``None``."""
+    from ..noise.correlation import NoiseCorrelation
+
+    with fits.open(path) as hdul:
+        if NOISE_CORRELATION_EXTNAME not in hdul:
+            return None
+        hdu = hdul[NOISE_CORRELATION_EXTNAME]
+        return NoiseCorrelation.from_map(hdu.data, str(hdu.header.get("NCSRC", "checkpoint")))
 
 
 def _checkpoint_spherex_psf_builds(image_set, root, settings):
@@ -397,6 +416,7 @@ class CheckpointManager:
 
     @classmethod
     def _restore_image_set(cls, manifests, roots):
+        from ..division.binning import noise_correlation_keys
         from .file_handler import GalaxyImageSet
 
         image_set = GalaxyImageSet(auto_ensure_filters=False)
@@ -404,6 +424,7 @@ class CheckpointManager:
             state = from_jsonable(manifest.get("state", {}))
             checkpoint = manifest.get("latest_checkpoint")
             records = checkpoint.get("files", []) if checkpoint else manifest.get("inputs", [])
+            missing_correlation = []
             for record in records:
                 observatory = str(record["observatory"])
                 band = str(record["band"])
@@ -414,6 +435,11 @@ class CheckpointManager:
                 if not science_path.is_file():
                     raise FileNotFoundError(f"Checkpoint science FITS is missing: {science_path}")
                 data, header = GalaxyImageSet._read_fits_image(science_path)
+                correlation = _read_noise_correlation(science_path)
+                if correlation is not None:
+                    image_set.set_noise_correlation(galaxy, observatory, band, correlation)
+                elif noise_correlation_keys(header):
+                    missing_correlation.append(f"{observatory}/{band}")
 
                 error = None
                 error_value = record.get("error")
@@ -462,6 +488,18 @@ class CheckpointManager:
                 )
                 image_set._cutout_shape[galaxy][observatory][band] = (
                     state.get("cutout_shape", {}).get(observatory, {}).get(band, set())
+                )
+
+            if missing_correlation:
+                from .reporting import emit_alert
+
+                emit_alert(
+                    f"{len(missing_correlation)} restored bands have NCORR header cards but no "
+                    f"{NOISE_CORRELATION_EXTNAME} HDU ({', '.join(missing_correlation[:5])}"
+                    f"{', ...' if len(missing_correlation) > 5 else ''}); their noise "
+                    "correlation is known only from the header cards",
+                    context=f"checkpoint resume {galaxy}",
+                    dedupe_key=("checkpoint-noisecor-missing", galaxy),
                 )
 
             safe_artifacts = state.get("safe_psf_artifacts", {})
@@ -606,10 +644,13 @@ class CheckpointManager:
                         step_id,
                         step_name,
                     )
-                    fits.PrimaryHDU(
-                        np.asarray(image, dtype=np.float32),
-                        header=header,
-                    ).writeto(science_path, overwrite=False)
+                    science_hdus = [fits.PrimaryHDU(np.asarray(image, dtype=np.float32), header=header)]
+                    has_correlation = getattr(self.image_set, "has_noise_correlation", None)
+                    if callable(has_correlation) and has_correlation(galaxy, observatory, band):
+                        science_hdus.append(_noise_correlation_hdu(
+                            self.image_set.get_noise_correlation(galaxy, observatory, band)
+                        ))
+                    fits.HDUList(science_hdus).writeto(science_path, overwrite=False)
                     error = self.image_set.error.get(galaxy, {}).get(observatory, {}).get(band)
                     written_error = None
                     if error is not None:

@@ -421,7 +421,7 @@ class ImageProcessingPipeline:
 
 
 from ..reduction.registration import Register
-from .unit import conversion
+from .unit import LEGACY_7DT_ZP_KEYS, conversion, normalize_unit_config
 from ..reduction.background import (
     BackgroundConfig,
     backgroundSubtraction,
@@ -440,8 +440,9 @@ from ..manipulation.mask import Masking
 from ..manipulation.sky_interpolate import interpolate_sky
 from ..division.binning import Bin
 from ..division.cutout import CutRegion
+from ..noise.config import ErrorModelConfig
 
-from .file_generator import inputGenerator
+from .file_generator import ERROR_MODEL_KEY, inputGenerator
 
 @dataclass
 class PipelineConfig:
@@ -497,7 +498,16 @@ def execute_pipeline(
     background_config: BackgroundConfig | dict = None,
     output_config: PipelineOutputConfig | dict = None,
     resume_from: str | Path | None = None,
+    error_model_config: ErrorModelConfig | dict | None = None,
+    unit_config: dict | None = None,
 ):
+    """Run the Spec7DT image pipeline and return the pixel catalogue.
+
+    ``unit_config`` controls the unit conversion; currently
+    ``{"7DT": {"zp_keys": ["ZP_TOT", "ZP_AUTO"]}}`` (the default) sets the 7DT
+    zero-point header keys in priority order. ``{"7DT": {"zp_keys": ["ZP_AUTO"]}}``
+    reproduces Spec7DT <= 0.16.
+    """
     checkpoint_manager = None
     completed_step_ids = ()
     resume_settings = None
@@ -521,6 +531,8 @@ def execute_pipeline(
             ("psf_strategy", psf_strategy, None),
             ("safe_psf_config", safe_psf_config, None),
             ("background_config", background_config, None),
+            ("error_model_config", error_model_config, None),
+            ("unit_config", unit_config, None),
         ):
             differs = value is not None if default is None else value != default
             if differs:
@@ -559,6 +571,12 @@ def execute_pipeline(
         psf_strategy = resume_settings.get("psf_strategy", "legacy")
         safe_psf_config = resume_settings.get("safe_psf_config")
         background_config = resume_settings.get("background_config")
+        error_model_config = resume_settings.get("error_model_config")
+        unit_config = normalize_unit_config(
+            resume_settings.get("unit_config"),
+            # Checkpoints written before unit_config converted 7DT with ZP_AUTO.
+            default_zp_keys=LEGACY_7DT_ZP_KEYS,
+        )
     else:
         if galaxy_image_set is None:
             raise TypeError("galaxy_image_set is required unless resume_from is provided")
@@ -579,6 +597,14 @@ def execute_pipeline(
             "mode": "legacy",
             "post_residual": False,
         }
+    if (
+        resume_settings is not None
+        and isinstance(background_config, dict)
+        and "psf_homogenized_spherex_mode" not in background_config
+    ):
+        # 0.16 manifests predate the PSF-homogenised SPHEREx default; keep
+        # their global-mode behaviour.
+        background_config = {**background_config, "psf_homogenized_spherex_mode": None}
 
     if psf_strategy is None:
         psf_strategy = "legacy" if psfconv_config is not None else "safe"
@@ -603,6 +629,8 @@ def execute_pipeline(
         else None
     )
     background_config = BackgroundConfig.from_value(background_config)
+    error_model_config = ErrorModelConfig.from_value(error_model_config)
+    unit_config = normalize_unit_config(unit_config)
     output_config = PipelineOutputConfig.from_value(output_config)
     if output_config.pdf_path is not None and not isinstance(plot_step, dict):
         raise ValueError("pdf_path requires plot_step to be a selector dictionary")
@@ -688,7 +716,10 @@ def execute_pipeline(
     if pipeline_config.enabled("background"):
         pipeline1.add_step(
             backgroundSubtraction,
-            config={"background_config": background_config},
+            config={
+                "background_config": background_config,
+                "error_model_config": error_model_config,
+            },
             step_id="background",
             mutates=(
                 ("data", "error")
@@ -699,7 +730,10 @@ def execute_pipeline(
     elif has_missing_error_maps(galaxy_image_set):
         pipeline1.add_step(
             estimateMissingError,
-            config={"background_config": background_config},
+            config={
+                "background_config": background_config,
+                "error_model_config": error_model_config,
+            },
             step_name="Estimate Missing Error",
             step_id="estimate_error",
             mutates=("error",),
@@ -811,6 +845,7 @@ def execute_pipeline(
     )
     pipeline_config.enabled("unit") and pipeline1.add_step(
         conversion().unitConvertor,
+        config={"unit_config": unit_config},
         step_name="Convert Unit",
         step_id="unit_convert",
         mutates=("data", "error", "header"),
@@ -887,6 +922,8 @@ def execute_pipeline(
                 asdict(safe_psf_config) if safe_psf_config is not None else None
             ),
             "background_config": asdict(background_config),
+            "error_model_config": asdict(error_model_config),
+            "unit_config": unit_config,
         }
         checkpoint_manager = CheckpointManager.create(
             galaxy_image_set,
@@ -907,13 +944,16 @@ def execute_pipeline(
         galaxy_image_set,
         cat_type,
         metadata_resolver=metadata_resolver,
+        error_model_config=error_model_config,
     )
     set_last_catalog = getattr(galaxy_image_set, "_set_last_catalog", None)
     if callable(set_last_catalog) and input_df is not None:
         flux_unit = "mJy" if pipeline_config.enabled("unit") else "native"
+        error_model = input_df.attrs.get(ERROR_MODEL_KEY)
         set_last_catalog(CatalogFrame(
             data=input_df,
             catalog_type=cat_type,
+            filter_metadata={ERROR_MODEL_KEY: error_model} if error_model else {},
             units={"flux": flux_unit, "error": flux_unit},
         ))
     if input_df is not None and checkpoint_manager is not None:

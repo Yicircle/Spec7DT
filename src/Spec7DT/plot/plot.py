@@ -15,6 +15,7 @@ from scipy.stats import percentileofscore
 from ..utils.utility import useful_functions
 from ..utils.file_generator import (
     add_total_flux_rows,
+    catalog_error_model,
     catalog_row_galaxies,
     galaxy_filter_columns,
 )
@@ -177,6 +178,7 @@ class DrawGalaxy:
                 galaxy_metadata,
                 metadata_config=metadata_config,
                 invalid_values=invalid_values,
+                error_model=catalog_error_model(catalog_frame),
             )
             selected_galaxies = (
                 sorted(available_catalog_galaxies)

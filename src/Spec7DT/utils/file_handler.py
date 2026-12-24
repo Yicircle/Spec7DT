@@ -76,6 +76,7 @@ class GalaxyImageSet:
         self._psf_match = {}
         self._psf_ensembles = {}
         self._product_metadata = {}
+        self._noise_correlation = {}
         self._cutout_shape = {}
         self._obs = {}
         self._files = {}
@@ -189,6 +190,7 @@ class GalaxyImageSet:
         self._cutout_shape[galaxy_name][observatory][band] = set()
         self._files[galaxy_name][observatory][band] = str(filepath)
         self._product_metadata[galaxy_name][observatory][band] = product_metadata
+        self._restore_noise_correlation(filepath, galaxy_name, observatory, band)
         self._invalidate_last_catalog()
 
         err_name = filepath.with_name(filepath.stem + "_err").with_suffix(filepath.suffix)
@@ -203,6 +205,22 @@ class GalaxyImageSet:
             error_data, _ = self._read_fits_image(err_name)
             self._error[galaxy_name][observatory][band] = error_data
             self._error_source[galaxy_name][observatory][band] = "file"
+
+    def _restore_noise_correlation(self, filepath, galaxy_name, observatory, band):
+        """Restore the rho of a Spec7DT checkpoint/output FITS (``NOISECOR`` HDU), if any."""
+        from .checkpoint import _read_noise_correlation
+
+        try:
+            correlation = _read_noise_correlation(filepath)
+        except (OSError, ValueError) as exc:
+            emit_alert(
+                f"NOISECOR HDU could not be read ({exc}); noise treated as white",
+                context=str(filepath),
+                dedupe_key=("noisecor-unreadable", str(filepath)),
+            )
+            return
+        if correlation is not None:
+            self.set_noise_correlation(galaxy_name, observatory, band, correlation)
 
     def add_array(
         self,
@@ -559,7 +577,13 @@ class GalaxyImageSet:
 
         # Safe PSF models and kernels are immutable analysis state. Preserve
         # them when independently loaded image sets are combined.
-        for attribute in ("_safe_psf_models", "_psf_match", "_psf_ensembles", "_product_metadata"):
+        for attribute in (
+            "_safe_psf_models",
+            "_psf_match",
+            "_psf_ensembles",
+            "_product_metadata",
+            "_noise_correlation",
+        ):
             destination = getattr(self, attribute, None)
             if destination is None:
                 destination = {}
@@ -649,6 +673,38 @@ class GalaxyImageSet:
         if not hasattr(self, "_product_metadata"):
             self._product_metadata = {}
         return self._product_metadata
+
+    def _noise_correlation_tree(self):
+        """Return the noise-correlation tree, initializing legacy unpickled instances."""
+        if not hasattr(self, "_noise_correlation"):
+            self._noise_correlation = {}
+        return self._noise_correlation
+
+    def has_noise_correlation(self, galaxy_name, observatory, band):
+        """Whether a pixel noise correlation is stored for this band."""
+        return band in self._noise_correlation_tree().get(galaxy_name, {}).get(observatory, {})
+
+    def get_noise_correlation(self, galaxy_name, observatory, band):
+        """Stored :class:`~Spec7DT.noise.NoiseCorrelation`, or white noise when none is stored."""
+        stored = self._noise_correlation_tree().get(galaxy_name, {}).get(observatory, {}).get(band)
+        if stored is not None:
+            return stored
+        from ..noise.correlation import NoiseCorrelation
+
+        return NoiseCorrelation.white()
+
+    def set_noise_correlation(self, galaxy_name, observatory, band, noise_correlation):
+        """Store the pixel noise correlation (a NoiseCorrelation or a centred rho map)."""
+        if not all([galaxy_name, observatory, band]):
+            raise KeyError("Specify galaxy, observatory, and band.")
+        from ..noise.correlation import NoiseCorrelation
+
+        if not isinstance(noise_correlation, NoiseCorrelation):
+            noise_correlation = NoiseCorrelation.from_map(noise_correlation, "user")
+        self._noise_correlation_tree().setdefault(galaxy_name, {}).setdefault(observatory, {})[
+            band
+        ] = noise_correlation
+        self._invalidate_last_catalog()
 
     @property
     def pipeline_output_dirs(self):
@@ -1077,12 +1133,16 @@ class ImageQuery():
         strict_version=True,
         drop_flagged_planes=True,
         psf_mismatch_policy="keep",
+        mask_partial_rejection=False,
+        apply_errscale=True,
+        mask_negative_holes=True,
     ):
         """Load one or more glob-matched SPHEREx cubes as 2-D bands.
 
-        ``drop_flagged_planes`` and ``psf_mismatch_policy`` apply only to
-        PSF-homogenized (``PSFMODE='CUBE-COMMON'``) cubes; see
-        :meth:`SpherexMosaicImporter.load`.
+        ``drop_flagged_planes``, ``psf_mismatch_policy``,
+        ``mask_partial_rejection``, ``apply_errscale`` and
+        ``mask_negative_holes`` apply only to PSF-homogenized
+        (``PSFMODE='CUBE-COMMON'``) cubes; see :meth:`SpherexMosaicImporter.load`.
         """
         from .spherex_cube import SpherexMosaicImporter
 
@@ -1119,6 +1179,9 @@ class ImageQuery():
                 channels=channels,
                 drop_flagged_planes=drop_flagged_planes,
                 psf_mismatch_policy=psf_mismatch_policy,
+                mask_partial_rejection=mask_partial_rejection,
+                apply_errscale=apply_errscale,
+                mask_negative_holes=mask_negative_holes,
             )
             loaded_dropped = getattr(loaded, "_spherex_dropped_planes", None)
             if loaded_dropped is not None:

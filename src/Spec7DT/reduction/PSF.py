@@ -634,24 +634,28 @@ class PointSpreadFunction:
             error_elapsed = perf_counter() - error_start
             error_status = "convolved"
 
+        from ..division.binning import convolve_noise_correlation
+
+        # Propagate the pixel noise correlation and rewrite the NCORR cards.
+        updated_header = header.copy()
+        error_factor = convolve_noise_correlation(
+            image_set,
+            updated_header,
+            kernel,
+            galaxy_name,
+            observatory,
+            band,
+            "the image was convolved with a PSF-matching kernel",
+        )
+        if convolved_err is not None and error_factor != 1.0:
+            convolved_err *= np.float32(error_factor)
+
         image_set.update_data(convolved_img, galaxy_name, observatory, band)
         if convolved_err is not None:
             image_set.update_error(convolved_err, galaxy_name, observatory, band)
-        from ..division.binning import noise_correlation_keys, strip_noise_correlation
-
-        if noise_correlation_keys(header):
-            update_header = getattr(image_set, "update_header", None)
-            if callable(update_header):
-                update_header(
-                    strip_noise_correlation(
-                        header.copy(),
-                        target_name,
-                        "the image was convolved with a PSF-matching kernel",
-                    ),
-                    galaxy_name,
-                    observatory,
-                    band,
-                )
+        update_header = getattr(image_set, "update_header", None)
+        if callable(update_header) and updated_header != header:
+            update_header(updated_header, galaxy_name, observatory, band)
 
         emit_detail(
             f"PSF convolution {target_name}: backend={engine.backend}, "

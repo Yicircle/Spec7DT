@@ -13,6 +13,11 @@ from astropy.wcs import WCS
 
 from .metadata import GalaxyMetadataConfig, GalaxyMetadataResolver
 from ..handlers.catalog_adapters import get_catalog_columns
+from ..noise.calibration import calibration_floor, normalize_observatory
+from ..noise.config import ErrorModelConfig
+from ..noise.correlation import NoiseCorrelation, region_variance
+from .reporting import emit_alert
+from .spherex_cube import parse_syscorr, syscorr_problems
 
 
 _PIXEL_ID_PATTERN = re.compile(r"^(?P<galaxy>.+)_(?P<pixel>\d+)$")
@@ -21,27 +26,88 @@ _CATALOG_METADATA_COLUMNS = ("id", "redshift", "distance")
 _FITS_MAX_COLUMNS = 999
 _DRILL_METADATA_SCHEMA_VERSION = 1
 
+# Catalogue error model (design section 3). The metadata dict travels in
+# ``df.attrs[ERROR_MODEL_KEY]`` and ``CatalogFrame.filter_metadata[ERROR_MODEL_KEY]``.
+ERROR_MODEL_KEY = "spec7dt_error_model"
+ERROR_MODEL_VERSION = 1
+ERROR_MODEL_EXTNAME_SUFFIX = "_ERRMODEL"
+# SPHEREx Explanatory Supplement v2.1, Eq. 19: 3% flux-calibration uncertainty.
+NATIVE_SPHEREX_SYS_FRACTION = 0.03
+# Scope of each SPHEREx SYS_* component when SYSCORR is absent (PLQVER < 6).
+_SPHEREX_DEFAULT_SCOPES = {
+    "PLANE": "PLANE",
+    "DICHROIC": "PLANE",
+    "PSF": "DETECTOR",
+    "CAL": "DETECTOR",
+}
+_SPHEREX_COMPONENT_HEADER_KEYS = {
+    "PLANE": "SPXSYSPL",
+    "DICHROIC": "SPXSYSDI",
+    "PSF": "SPXSYSPS",
+    "CAL": "SPXSYSCA",
+}
+
+
+class ErrorModelMetadata(dict):
+    """Catalogue error-model metadata (a plain JSON-like dict; treat as read-only).
+
+    pandas deep-copies ``DataFrame.attrs`` on nearly every operation; this
+    mapping is shared instead of copied so that large per-band ``rho`` lists do
+    not slow down column access.
+    """
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        # Pickle as a plain dict so catalogues unpickle without Spec7DT >= 0.17.
+        return (dict, (dict(self),))
+
 
 class inputGenerator:
     def __init__(self):
         pass
 
     @classmethod
-    def dataframe_generator(cls, image_set, cat_type, metadata_resolver=None):
+    def dataframe_generator(
+        cls,
+        image_set,
+        cat_type,
+        metadata_resolver=None,
+        error_model_config=None,
+    ):
+        """Build the pixel catalogue of every galaxy in ``image_set``.
+
+        ``<band>_err`` is the statistical error map combined in quadrature with
+        the band's fractional systematic error (``ErrorModelConfig``); the S/N
+        mask uses the statistical error. The per-band error model is stored in
+        ``df.attrs[ERROR_MODEL_KEY]``.
+        """
         metadata_resolver = metadata_resolver or GalaxyMetadataResolver()
+        config = ErrorModelConfig.from_value(error_model_config)
         galaxy_frames = []
         ordered_data_columns = []
+        galaxy_models = {}
 
         for galaxy, observatories in image_set.data.items():
             data_dict = {}
+            column_pairs = []
+            band_models = {}
             expected_size = None
+            galaxy_shape = None
 
             for observatory, bands in observatories.items():
                 for band, values in bands.items():
                     path = f"{galaxy}/{observatory}/{band}"
-                    flat_values = np.asarray(values).flatten()
+                    values = np.asarray(values)
+                    flat_values = values.flatten()
                     if expected_size is None:
                         expected_size = flat_values.size
+                        galaxy_shape = (
+                            [int(values.shape[0]), int(values.shape[1])]
+                            if values.ndim == 2
+                            else [1, int(flat_values.size)]
+                        )
                     elif flat_values.size != expected_size:
                         raise ValueError(
                             f"Image size mismatch within galaxy '{galaxy}': "
@@ -61,6 +127,10 @@ class inputGenerator:
                     error_column = f"{flux_column}_err"
                     data_dict[flux_column] = flat_values
                     data_dict[error_column] = flat_error
+                    column_pairs.append((flux_column, error_column))
+                    band_models[flux_column] = band_error_model(
+                        image_set, galaxy, observatory, band, config
+                    )
                     for column in (flux_column, error_column):
                         if column not in ordered_data_columns:
                             ordered_data_columns.append(column)
@@ -79,18 +149,26 @@ class inputGenerator:
                     local_df[column] = local_df[column].astype(dtype)
                 local_df[column] = local_df[column].astype("float32")
 
-            flux_columns = [column for column in data_dict if not column.endswith("_err")]
+            flux_columns = [flux_column for flux_column, _ in column_pairs]
             if flux_columns:
                 flux_cut = ((local_df[flux_columns] > 0).sum(axis=1)
                             >= (len(flux_columns) / 2))
                 local_df = local_df.loc[flux_cut].copy()
 
-                for flux_column in flux_columns:
-                    error_column = f"{flux_column}_err"
+                for flux_column, error_column in column_pairs:
+                    # S/N mask on the statistical error only.
                     mask = local_df[error_column] > 0.5 * local_df[flux_column]
                     local_df.loc[mask, [flux_column, error_column]] = np.nan
+                    fraction_sq = _systematic_fraction_sq(band_models[flux_column])
+                    if fraction_sq > 0:
+                        flux = local_df[flux_column].to_numpy(dtype=np.float64)
+                        stat = local_df[error_column].to_numpy(dtype=np.float64)
+                        local_df[error_column] = np.sqrt(
+                            stat * stat + fraction_sq * flux * flux
+                        ).astype(np.float32)
 
             galaxy_frames.append(local_df)
+            galaxy_models[str(galaxy)] = {"shape": galaxy_shape, "bands": band_models}
 
         if galaxy_frames:
             df = pd.concat(galaxy_frames, ignore_index=True, sort=False)
@@ -101,6 +179,7 @@ class inputGenerator:
         df = df.astype({"id": "str"})
         column_names = get_catalog_columns(cat_type, ordered_data_columns)
         df.rename(columns=column_names, inplace=True)
+        error_model = _catalog_error_model(galaxy_models, column_names, config)
 
         # Consolidate the many flux/error blocks before adding metadata columns.
         df = df.copy()
@@ -115,7 +194,497 @@ class inputGenerator:
                                 for column in ordered_data_columns]
         df = df[["id", *renamed_data_columns, "redshift"]]
         df.reset_index(drop=True, inplace=True)
+        df.attrs[ERROR_MODEL_KEY] = error_model
         return df
+
+
+# ---------------------------------------------------------------------------
+# Catalogue error model
+# ---------------------------------------------------------------------------
+
+def _finite_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def _header_get(header, key):
+    try:
+        return header.get(key) if header is not None else None
+    except (AttributeError, TypeError):
+        return None
+
+
+def _image_tree_value(image_set, attribute, galaxy, observatory, band):
+    try:
+        return getattr(image_set, attribute)[galaxy][observatory][band]
+    except (AttributeError, KeyError, TypeError):
+        return None
+
+
+_NCORR_CARD = re.compile(r"^NCORR(?:F\d+|SC|TOT)$")
+_WARNED_HEADER_ONLY_RHO = set()
+
+
+def _band_noise_correlation(image_set, galaxy, observatory, band, header=None):
+    has_stored = getattr(image_set, "has_noise_correlation", None)
+    getter = getattr(image_set, "get_noise_correlation", None)
+    if callable(getter) and (not callable(has_stored) or has_stored(galaxy, observatory, band)):
+        return getter(galaxy, observatory, band)
+    try:
+        keys = [key for key in (header or {}).keys() if _NCORR_CARD.match(str(key).upper())]
+    except AttributeError:
+        keys = []
+    label = f"{galaxy}/{observatory}/{band}"
+    if keys and label not in _WARNED_HEADER_ONLY_RHO:
+        _WARNED_HEADER_ONLY_RHO.add(label)
+        emit_alert(
+            "the header has NCORR cards but no noise correlation (rho) is stored; "
+            "catalogue total errors assume white noise and are under-estimated. "
+            "Load Spec7DT FITS files with their NOISECOR HDU to keep rho.",
+            context=label,
+            dedupe_key=("catalog-header-only-rho", label),
+        )
+    return NoiseCorrelation.white()
+
+
+def _spherex_fractions(product, header):
+    """``(f_plane, f_group, detector, fraction_source)`` of one SPHEREx band."""
+    provenance = dict(getattr(product, "provenance", None) or {})
+    detector = getattr(product, "detector", None)
+    if detector is None:
+        detector = _header_get(header, "DETECTOR")
+    try:
+        detector = int(detector) if detector is not None else None
+    except (TypeError, ValueError):
+        detector = None
+
+    homogenized = bool(provenance.get("psf_homogenized")) or bool(
+        _header_get(header, "SPXPSFH")
+    )
+    if not homogenized:
+        return 0.0, NATIVE_SPHEREX_SYS_FRACTION, detector, "SPHEREx:native-ES-v2.1"
+
+    components = {}
+    stored = provenance.get("sys_components") or {}
+    for component, key in _SPHEREX_COMPONENT_HEADER_KEYS.items():
+        value = _finite_float(stored.get(component))
+        if value is None:
+            value = _finite_float(_header_get(header, key))
+        if value is not None:
+            components[component] = value
+
+    scopes = {
+        str(name).upper(): str(scope).upper()
+        for name, scope in dict(provenance.get("sys_correlation") or {}).items()
+    }
+    if not scopes:
+        scopes = parse_syscorr(_header_get(header, "SPXSYSCR"))
+    problems = list(provenance.get("sys_correlation_problems") or ()) or syscorr_problems(
+        _header_get(header, "SPXSYSCR")
+    )
+    if problems:
+        # Producer Q11e: unknown SYSCORR entries -> plane-diagonal SYS_FRAC.
+        sys_frac = _finite_float(_header_get(header, "SPXSYS"))
+        if sys_frac is None and components:
+            sys_frac = float(np.sqrt(sum(value * value for value in components.values())))
+        if sys_frac is not None:
+            return sys_frac, 0.0, detector, "SPHEREx:SYS_FRAC-diagonal"
+    if components:
+        source = "SPHEREx:SYSCORR" if scopes else "SPHEREx:v4-components"
+        resolved = {**_SPHEREX_DEFAULT_SCOPES, **scopes}
+        plane_sq = sum(
+            value * value for name, value in components.items()
+            if resolved.get(name, "DETECTOR") == "PLANE"
+        )
+        group_sq = sum(
+            value * value for name, value in components.items()
+            if resolved.get(name, "DETECTOR") != "PLANE"
+        )
+        return float(np.sqrt(plane_sq)), float(np.sqrt(group_sq)), detector, source
+
+    sys_frac = _finite_float(_header_get(header, "SPXSYS"))
+    if sys_frac is not None:
+        return 0.0, sys_frac, detector, "SPHEREx:SYS_FRAC"
+    return 0.0, NATIVE_SPHEREX_SYS_FRACTION, detector, "SPHEREx:default-ES-v2.1"
+
+
+def _warn_spherex_floor_override(config):
+    """SPHEREx fractions come from the product; calibration_floor overrides do not apply."""
+    if not any(
+        str(key).strip().casefold() == "spherex" for key in config.calibration_floor
+    ):
+        return
+    emit_alert(
+        "ErrorModelConfig.calibration_floor entries for SPHEREx are ignored: SPHEREx "
+        "systematic fractions come from the product (SYS_* columns / ES v2.1)",
+        context="calibration floor",
+        dedupe_key=("calibration-floor-spherex-ignored",),
+    )
+
+
+def band_error_model(image_set, galaxy, observatory, band, config=None):
+    """Systematic fractions, group and pixel correlation of one band.
+
+    Returns a JSON-serialisable dict with ``observatory``, ``band``,
+    ``f_sys_plane`` (independent between bands), ``f_sys_group`` (common to all
+    bands of ``group``), ``group``, ``detector``, ``rho`` (nested list),
+    ``rho_total`` and ``fraction_source``.
+    """
+    config = ErrorModelConfig.from_value(config)
+    header = _image_tree_value(image_set, "header", galaxy, observatory, band)
+    product = _image_tree_value(image_set, "product_metadata", galaxy, observatory, band)
+    noise_correlation = _band_noise_correlation(image_set, galaxy, observatory, band, header)
+
+    detector = None
+    if str(observatory).strip().casefold() == "spherex":
+        _warn_spherex_floor_override(config)
+        f_plane, f_group, detector, source = _spherex_fractions(product, header)
+        group = "SPHEREx" if detector is None else f"SPHEREx:D{detector}"
+    else:
+        f_plane = 0.0
+        if config.systematic_errors:
+            f_group, source = calibration_floor(
+                observatory, band, header=header, overrides=config
+            )
+        else:
+            f_group, source = 0.0, "disabled"
+        group = normalize_observatory(observatory)
+    if not config.systematic_errors:
+        f_plane, f_group, source = 0.0, 0.0, "disabled"
+
+    zero_point = _band_zero_point(header)
+    return {
+        "observatory": str(observatory),
+        "band": str(band),
+        "f_sys_plane": float(f_plane),
+        "f_sys_group": float(f_group),
+        "group": str(group),
+        "detector": detector,
+        "rho": noise_correlation.rho.tolist(),
+        "rho_total": float(noise_correlation.total()),
+        "fraction_source": str(source),
+        **zero_point,
+    }
+
+
+def _band_zero_point(header):
+    """Zero point the unit conversion used (``ZPKEY``/``ZPUSED``/``EZPKEY``/``EZPUSED`` cards).
+
+    ``zp_key`` is ``None`` for bands converted without a header zero point.
+    """
+    zp_key = _header_get(header, "ZPKEY")
+    if not zp_key:
+        return {"zp_key": None, "zp_used": None, "ezp_key": None, "ezp_used": None}
+    ezp_key = _header_get(header, "EZPKEY")
+    return {
+        "zp_key": str(zp_key),
+        "zp_used": _finite_float(_header_get(header, "ZPUSED")),
+        "ezp_key": str(ezp_key) if ezp_key else None,
+        "ezp_used": _finite_float(_header_get(header, "EZPUSED")),
+    }
+
+
+def _systematic_fraction_sq(band_model):
+    return float(band_model.get("f_sys_plane") or 0.0) ** 2 + float(
+        band_model.get("f_sys_group") or 0.0
+    ) ** 2
+
+
+def _catalog_error_model(galaxy_models, column_names, config):
+    """Key the raw band models by the adapted (renamed) catalogue columns."""
+    galaxies = {}
+    for galaxy, galaxy_model in galaxy_models.items():
+        bands = {}
+        for raw_flux, band_model in galaxy_model["bands"].items():
+            entry = dict(band_model)
+            entry["error_column"] = column_names.get(f"{raw_flux}_err", f"{raw_flux}_err")
+            bands[column_names.get(raw_flux, raw_flux)] = entry
+        galaxies[galaxy] = {"shape": list(galaxy_model["shape"]), "bands": bands}
+    return ErrorModelMetadata(
+        version=ERROR_MODEL_VERSION,
+        systematic_errors=bool(config.systematic_errors),
+        correlated_totals=bool(config.correlated_totals),
+        galaxies=galaxies,
+    )
+
+
+def catalog_error_model(source):
+    """Return the error-model metadata of a DataFrame or CatalogFrame, or ``None``."""
+    if source is None:
+        return None
+    filter_metadata = getattr(source, "filter_metadata", None)
+    if hasattr(filter_metadata, "get") and filter_metadata.get(ERROR_MODEL_KEY):
+        return filter_metadata[ERROR_MODEL_KEY]
+    frame = getattr(source, "data", source)
+    attrs = getattr(frame, "attrs", None)
+    if hasattr(attrs, "get") and attrs.get(ERROR_MODEL_KEY):
+        return attrs[ERROR_MODEL_KEY]
+    return None
+
+
+def _legacy_error_columns(columns):
+    """Error columns of a catalogue without error-model metadata.
+
+    ``<flux>_err`` (CIGALE/native names) and ``E_<x>`` paired with ``F_<x>``
+    (EAZY names) are errors; 0.16 summed ``E_`` columns linearly.
+    """
+    names = set(columns)
+    errors = set()
+    for column in columns:
+        name = str(column)
+        if name.endswith("_err"):
+            errors.add(column)
+        elif name.startswith("E_") and f"F_{name[2:]}" in names:
+            errors.add(column)
+    return errors
+
+
+def _pixel_indices(identifiers, shape):
+    """Flat pixel index of every ``<galaxy>_<pixel>`` row (validated against ``shape``)."""
+    indices = []
+    for identifier in identifiers:
+        match = _PIXEL_ID_PATTERN.fullmatch(str(identifier))
+        indices.append(-1 if match is None else int(match.group("pixel")))
+    indices = np.asarray(indices, dtype=np.int64)
+    ny, nx = (int(value) for value in shape)
+    if np.any((indices < 0) | (indices >= ny * nx)):
+        raise ValueError(f"Pixel IDs fall outside the catalogue image shape {ny}x{nx}.")
+    if pd.Index(indices).has_duplicates:
+        raise ValueError("Pixel IDs must be unique to compute correlated total errors.")
+    return indices
+
+
+def _recover_statistical_error(flux, error, fraction_sq):
+    """sqrt(max(err^2 - f^2 F^2, 0)); rows without a finite flux keep ``err``."""
+    if fraction_sq <= 0:
+        return error
+    stat = error.copy()
+    has_flux = np.isfinite(flux) & np.isfinite(error)
+    stat[has_flux] = np.sqrt(np.maximum(
+        error[has_flux] ** 2 - fraction_sq * flux[has_flux] ** 2, 0.0
+    ))
+    return stat
+
+
+def _band_rho(band_model):
+    return np.asarray(band_model.get("rho") or [[1.0]], dtype=np.float64)
+
+
+def _is_white(rho):
+    return rho.size == 1 or not np.any(np.delete(rho.ravel(), rho.size // 2))
+
+
+def _modelled_total_error(flux, error, pixel_index, shape, band_model, correlated):
+    """Integrated error: hypot(s_T, sqrt(f_p^2 + f_g^2) |F_T|) with correlated s_T."""
+    fraction_sq = _systematic_fraction_sq(band_model)
+    stat = _recover_statistical_error(flux, error, fraction_sq)
+    rho = _band_rho(band_model)
+    if correlated and not _is_white(rho):
+        ny, nx = (int(value) for value in shape)
+        valid = np.isfinite(stat)
+        sigma = np.full(ny * nx, np.nan, dtype=np.float64)
+        sigma[pixel_index[valid]] = stat[valid]
+        stat_total = float(np.sqrt(region_variance(sigma.reshape(ny, nx), None, rho)))
+    else:
+        stat_total = float(np.sqrt(np.nansum(stat ** 2)))
+    flux_total = float(np.nansum(flux))
+    sys_total = float(np.sqrt(fraction_sq)) * abs(flux_total)
+    return stat_total if sys_total == 0 else float(np.hypot(stat_total, sys_total))
+
+
+def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
+    """Split catalogue errors into statistical and systematic components.
+
+    ``source`` is a catalogue DataFrame (with ``attrs[ERROR_MODEL_KEY]``) or a
+    ``CatalogFrame``; ``error_model`` overrides the attached metadata (e.g. from
+    :func:`read_catalog_error_model`). Returns a long DataFrame with columns
+    ``id, column, flux, error, stat, sys_plane, sys_group, group, detector``;
+    ``sys_plane = f_sys_plane |F|`` and ``sys_group = f_sys_group |F|``. Rows
+    whose flux or error is invalid have NaN components. ``<galaxy>_Total`` rows
+    are decomposed the same way.
+    """
+    model = error_model if error_model is not None else catalog_error_model(source)
+    if not model:
+        raise ValueError(
+            "The catalogue has no Spec7DT error-model metadata; build it with "
+            "Spec7DT 0.17+ or pass error_model=."
+        )
+    frame = getattr(source, "data", source)
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError("source must be a pandas.DataFrame or a CatalogFrame.")
+    row_galaxies = catalog_row_galaxies(frame)
+    invalid_numbers = np.asarray(tuple(invalid_values), dtype=float)
+
+    def clean(column, mask):
+        values = pd.to_numeric(frame.loc[mask, column], errors="coerce").to_numpy(dtype=float)
+        bad = ~np.isfinite(values)
+        if invalid_numbers.size:
+            bad |= np.isin(values, invalid_numbers)
+        values[bad] = np.nan
+        return values
+
+    pieces = []
+    for galaxy, galaxy_model in model.get("galaxies", {}).items():
+        mask = (row_galaxies == galaxy).to_numpy()
+        if not mask.any():
+            continue
+        identifiers = frame.loc[mask, "id"].astype(str).to_numpy()
+        for flux_column, band_model in galaxy_model.get("bands", {}).items():
+            error_column = band_model.get("error_column")
+            if flux_column not in frame.columns or error_column not in frame.columns:
+                continue
+            flux = clean(flux_column, mask)
+            error = clean(error_column, mask)
+            invalid = ~(np.isfinite(flux) & np.isfinite(error))
+            flux[invalid] = np.nan
+            error[invalid] = np.nan
+            stat = _recover_statistical_error(flux, error, _systematic_fraction_sq(band_model))
+            pieces.append(pd.DataFrame({
+                "id": identifiers,
+                "column": flux_column,
+                "flux": flux,
+                "error": error,
+                "stat": stat,
+                "sys_plane": float(band_model.get("f_sys_plane") or 0.0) * np.abs(flux),
+                "sys_group": float(band_model.get("f_sys_group") or 0.0) * np.abs(flux),
+                "group": band_model.get("group"),
+                "detector": band_model.get("detector"),
+            }))
+    columns = ["id", "column", "flux", "error", "stat", "sys_plane", "sys_group", "group", "detector"]
+    if not pieces:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(pieces, ignore_index=True)[columns]
+
+
+def _error_model_hdus(error_model, galaxies, filter_columns):
+    """One ``<GAL>_ERRMODEL`` table per galaxy (band fractions, group, rho)."""
+    hdus = []
+    for galaxy in galaxies:
+        galaxy_model = error_model.get("galaxies", {}).get(galaxy)
+        if not galaxy_model:
+            continue
+        bands = galaxy_model.get("bands", {})
+        rows = []
+        for observatory, band, flux_column, error_column in filter_columns[galaxy]:
+            band_model = bands.get(flux_column)
+            if band_model is None:
+                continue
+            rho = _band_rho(band_model)
+            detector = band_model.get("detector")
+            rows.append({
+                "flux_column": str(flux_column),
+                "error_column": str(error_column),
+                "observatory": str(observatory),
+                "band": str(band),
+                "group": str(band_model.get("group", "")),
+                "detector": -1 if detector is None else int(detector),
+                "f_sys_plane": float(band_model.get("f_sys_plane") or 0.0),
+                "f_sys_group": float(band_model.get("f_sys_group") or 0.0),
+                "f_sys": float(np.sqrt(_systematic_fraction_sq(band_model))),
+                "rho_total": float(band_model.get("rho_total", rho.sum())),
+                "NCORRF3": float(NoiseCorrelation(rho).block_factor(3)),
+                "fraction_source": str(band_model.get("fraction_source", "")),
+                "rho": json.dumps(rho.tolist()),
+                # Zero point used for the unit conversion ("" / NaN when none).
+                "zp_key": str(band_model.get("zp_key") or ""),
+                "zp_used": _nan_if_none(band_model.get("zp_used")),
+                "ezp_key": str(band_model.get("ezp_key") or ""),
+                "ezp_used": _nan_if_none(band_model.get("ezp_used")),
+            })
+        if not rows:
+            continue
+        hdu = fits.table_to_hdu(Table(rows=rows))
+        hdu.name = f"{_safe_output_component(galaxy).upper()}{ERROR_MODEL_EXTNAME_SUFFIX}"
+        # Not 'GALAXY': catalogue readers collect every table with a GALAXY card.
+        hdu.header["EMGAL"] = (str(galaxy), "Galaxy of this error-model table")
+        hdu.header["EMVER"] = (int(error_model.get("version", ERROR_MODEL_VERSION)), "Error-model version")
+        hdu.header["EMNY"] = (int(galaxy_model["shape"][0]), "Catalogue image rows")
+        hdu.header["EMNX"] = (int(galaxy_model["shape"][1]), "Catalogue image columns")
+        hdu.header["EMSYSERR"] = (
+            bool(error_model.get("systematic_errors", True)), "Systematic terms in _err"
+        )
+        hdu.header["EMCORTOT"] = (
+            bool(error_model.get("correlated_totals", True)), "Correlated total errors"
+        )
+        hdus.append(hdu)
+    return hdus
+
+
+def _nan_if_none(value):
+    number = _finite_float(value)
+    return np.nan if number is None else number
+
+
+def _zero_point_from_row(row, colnames):
+    """Zero-point fields of one ``_ERRMODEL`` row (absent before Spec7DT 0.17 ZP_TOT support)."""
+    if "zp_key" not in colnames:
+        return {}
+    return {
+        "zp_key": str(row["zp_key"]).strip() or None,
+        "zp_used": _finite_float(row["zp_used"]),
+        "ezp_key": str(row["ezp_key"]).strip() or None,
+        "ezp_used": _finite_float(row["ezp_used"]),
+    }
+
+
+def read_catalog_error_model(path):
+    """Rebuild the error-model metadata from the ``*_ERRMODEL`` HDUs of a FITS catalogue.
+
+    Returns ``None`` for catalogues written without an error model (Spec7DT <= 0.16).
+    """
+    galaxies = {}
+    flags = {"version": ERROR_MODEL_VERSION, "systematic_errors": True, "correlated_totals": True}
+    with fits.open(path, memmap=False) as hdul:
+        for hdu in hdul[1:]:
+            if not str(hdu.name).upper().endswith(ERROR_MODEL_EXTNAME_SUFFIX):
+                continue
+            if "EMGAL" not in hdu.header:
+                continue
+            flags = {
+                "version": int(hdu.header.get("EMVER", ERROR_MODEL_VERSION)),
+                "systematic_errors": bool(hdu.header.get("EMSYSERR", True)),
+                "correlated_totals": bool(hdu.header.get("EMCORTOT", True)),
+            }
+            bands = {}
+            table = Table(hdu.data)
+            for row in table:
+                detector = int(row["detector"])
+                bands[str(row["flux_column"])] = {
+                    "observatory": str(row["observatory"]),
+                    "band": str(row["band"]),
+                    "error_column": str(row["error_column"]),
+                    "f_sys_plane": float(row["f_sys_plane"]),
+                    "f_sys_group": float(row["f_sys_group"]),
+                    "group": str(row["group"]),
+                    "detector": None if detector < 0 else detector,
+                    "rho": json.loads(str(row["rho"])),
+                    "rho_total": float(row["rho_total"]),
+                    "fraction_source": str(row["fraction_source"]),
+                    **_zero_point_from_row(row, table.colnames),
+                }
+            galaxies[str(hdu.header["EMGAL"])] = {
+                "shape": [int(hdu.header["EMNY"]), int(hdu.header["EMNX"])],
+                "bands": bands,
+            }
+    if not galaxies:
+        return None
+    return ErrorModelMetadata(flags, galaxies=galaxies)
+
+
+def _galaxy_error_model(error_model, galaxy):
+    """Single-galaxy copy of the metadata (used for per-galaxy sidecars)."""
+    galaxy_model = (error_model or {}).get("galaxies", {}).get(galaxy)
+    if not galaxy_model:
+        return None
+    return {
+        "version": error_model.get("version", ERROR_MODEL_VERSION),
+        "systematic_errors": error_model.get("systematic_errors", True),
+        "correlated_totals": error_model.get("correlated_totals", True),
+        "galaxies": {galaxy: galaxy_model},
+    }
 
 
 def add_total_flux_rows(
@@ -124,16 +693,25 @@ def add_total_flux_rows(
     *,
     metadata_config: GalaxyMetadataConfig | dict | None = None,
     invalid_values: tuple[float, ...] = (99.0, -99.0),
+    error_model: dict | None = None,
 ) -> pd.DataFrame:
     """Return a catalog copy with one integrated-flux row per galaxy.
 
     Pixel rows must use ``<galaxy>_<integer>`` IDs.  Manual metadata takes
-    precedence over cached and live NED metadata.  Flux errors are combined
-    in quadrature; other numeric catalog columns are summed.
+    precedence over cached and live NED metadata.  Fluxes are summed over the
+    rows present in ``df``.
+
+    With error-model metadata (``error_model``, else ``df.attrs[ERROR_MODEL_KEY]``)
+    a band's total error is ``hypot(s_T, sqrt(f_p^2 + f_g^2) |F_T|)``, where
+    ``s_T^2 = sum_ij s_i s_j rho(i - j)`` over the surviving pixels and the
+    statistical errors ``s`` are recovered from the catalogue errors. Without
+    metadata, errors (``*_err`` and EAZY ``E_*``) are combined in quadrature.
+    Other numeric catalog columns are summed.
     """
     if "id" not in df.columns:
         raise ValueError("add_total_flux_rows requires an 'id' column.")
 
+    model = error_model if error_model is not None else catalog_error_model(df)
     result = df.copy(deep=True)
     total_mask = result["id"].astype(str).str.match(_TOTAL_ID_PATTERN)
     result = result.loc[~total_mask].copy()
@@ -176,9 +754,34 @@ def add_total_flux_rows(
         and pd.api.types.is_numeric_dtype(result[column])
     ]
 
+    legacy_errors = _legacy_error_columns(numeric_columns)
+    correlated = bool((model or {}).get("correlated_totals", True))
+    if not model and legacy_errors:
+        emit_alert(
+            "no Spec7DT error model is attached; total errors combine the error "
+            "columns in quadrature as purely statistical. Spec7DT >= 0.17 errors "
+            "include systematic terms: pass error_model=read_catalog_error_model(path) "
+            "for a catalogue read from FITS, and use concat_catalogs() instead of "
+            "pandas.concat (which drops differing DataFrame.attrs)",
+            context="add_total_flux_rows",
+            dedupe_key=("total-rows-no-error-model",),
+        )
+    unmodelled_errors = {}
+
     total_rows = []
     for galaxy in galaxies:
         galaxy_mask = row_galaxies == galaxy
+        galaxy_model = (model or {}).get("galaxies", {}).get(galaxy) or {}
+        modelled = {
+            band_model["error_column"]: (flux_column, band_model)
+            for flux_column, band_model in galaxy_model.get("bands", {}).items()
+            if flux_column in numeric_columns
+            and band_model.get("error_column") in numeric_columns
+        }
+        if model:
+            for column in legacy_errors:
+                if column not in modelled:
+                    unmodelled_errors.setdefault(str(column), []).append(str(galaxy))
         redshift = resolver.get_redshift(galaxy)
         distance = resolver.get_distance(galaxy)
         result.loc[galaxy_mask, "redshift"] = (
@@ -193,7 +796,7 @@ def add_total_flux_rows(
         total_row["redshift"] = np.nan if redshift is None else redshift
         total_row["distance"] = np.nan if distance is None else distance
 
-        for column in numeric_columns:
+        def cleaned(column):
             values = pd.to_numeric(
                 result.loc[galaxy_mask, column], errors="coerce"
             ).to_numpy(dtype=float)
@@ -201,17 +804,104 @@ def add_total_flux_rows(
             if invalid_numbers.size:
                 invalid |= np.isin(values, invalid_numbers)
             values[invalid] = np.nan
-            if column.endswith("_err"):
+            return values
+
+        needs_index = correlated and any(
+            not _is_white(_band_rho(band_model)) for _, band_model in modelled.values()
+        )
+        pixel_index = (
+            _pixel_indices(result.loc[galaxy_mask, "id"], galaxy_model["shape"])
+            if needs_index
+            else None
+        )
+        for column in numeric_columns:
+            values = cleaned(column)
+            if column in modelled:
+                flux_column, band_model = modelled[column]
+                total_row[column] = _modelled_total_error(
+                    cleaned(flux_column),
+                    values,
+                    pixel_index,
+                    galaxy_model["shape"],
+                    band_model,
+                    correlated,
+                )
+            elif column in legacy_errors:
                 total_row[column] = float(np.sqrt(np.nansum(values ** 2)))
             else:
                 total_row[column] = float(np.nansum(values))
 
         total_rows.append(total_row)
 
+    if unmodelled_errors:
+        listed = ", ".join(
+            f"{column} ({'/'.join(galaxies)})"
+            for column, galaxies in sorted(unmodelled_errors.items())[:8]
+        )
+        emit_alert(
+            f"{len(unmodelled_errors)} error columns have no band in the attached error "
+            f"model ({listed}{', ...' if len(unmodelled_errors) > 8 else ''}); their totals "
+            "are summed in quadrature, which averages any systematic term down. Renamed "
+            "columns or catalogues of other runs need a matching error model "
+            "(see concat_catalogs)",
+            context="add_total_flux_rows",
+            dedupe_key=("total-rows-unmodelled", tuple(sorted(unmodelled_errors))),
+        )
+
     totals_df = pd.DataFrame(total_rows, columns=result.columns)
     df_return = pd.concat([result, totals_df], ignore_index=True, sort=False)
     df_return = df_return.fillna(-99.0)
+    df_return.attrs = dict(df.attrs)
+    if model:
+        df_return.attrs[ERROR_MODEL_KEY] = (
+            model if isinstance(model, ErrorModelMetadata) else ErrorModelMetadata(model)
+        )
     return df_return
+
+
+def concat_catalogs(catalogs, **concat_kwargs) -> pd.DataFrame:
+    """``pandas.concat`` of catalogue DataFrames (or CatalogFrames) keeping the error model.
+
+    ``pandas.concat`` drops ``DataFrame.attrs`` that differ between inputs, so the
+    per-galaxy error models of separate runs would be lost and total errors would
+    fall back to a purely statistical quadrature sum. The models are merged here;
+    a galaxy present in two catalogues must have the same model, and the
+    ``systematic_errors``/``correlated_totals`` flags must agree.
+    """
+    catalogs = list(catalogs)
+    frames = [getattr(catalog, "data", catalog) for catalog in catalogs]
+    result = pd.concat(frames, **concat_kwargs)
+    models = [catalog_error_model(catalog) for catalog in catalogs]
+    present = [model for model in models if model]
+    if not present:
+        return result
+    if len(present) != len(models):
+        emit_alert(
+            f"{len(models) - len(present)} of {len(models)} catalogues have no error "
+            "model; their bands are not modelled in the combined catalogue",
+            context="concat_catalogs",
+            dedupe_key=("concat-catalogs-missing-model",),
+        )
+    flags = {}
+    for name in ("systematic_errors", "correlated_totals"):
+        values = {bool(model.get(name, True)) for model in present}
+        if len(values) > 1:
+            raise ValueError(f"Cannot concatenate catalogues with different {name} settings.")
+        flags[name] = values.pop()
+    galaxies = {}
+    for model in present:
+        for galaxy, galaxy_model in model.get("galaxies", {}).items():
+            if galaxy in galaxies and galaxies[galaxy] != galaxy_model:
+                raise ValueError(
+                    f"Galaxy {galaxy!r} appears in several catalogues with different error models."
+                )
+            galaxies[galaxy] = galaxy_model
+    result.attrs[ERROR_MODEL_KEY] = ErrorModelMetadata(
+        version=max(int(model.get("version", ERROR_MODEL_VERSION)) for model in present),
+        galaxies=galaxies,
+        **flags,
+    )
+    return result
 
 
 def _total_metadata_config(
@@ -316,6 +1006,7 @@ def prepare_galaxy_catalogs(
             galaxy_metadata,
             metadata_config=metadata_config,
             invalid_values=invalid_values,
+            error_model=catalog_error_model(catalog_frame),
         )
         if include_total
         else df.copy(deep=True)
@@ -785,7 +1476,12 @@ def write_image_set_catalog(
     include_drill_metadata=False,
     overwrite=False,
 ):
-    """Write a stored pipeline catalog using per-galaxy filter selections."""
+    """Write a stored pipeline catalog using per-galaxy filter selections.
+
+    FITS output gets one ``<GAL>_ERRMODEL`` table per galaxy when the catalog
+    carries error-model metadata (see :func:`read_catalog_error_model`); ASCII
+    drilling sidecars carry it under ``error_model``.
+    """
     output_path = Path(output_path)
     output_format = _normalize_catalog_format(output_path, format)
     galaxy_catalogs, filter_columns = prepare_galaxy_catalogs(
@@ -797,6 +1493,7 @@ def write_image_set_catalog(
         invalid_values=invalid_values,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    error_model = catalog_error_model(catalog_frame)
     drilling_metadata = (
         _build_drilling_metadata(
             image_set,
@@ -851,6 +1548,8 @@ def write_image_set_catalog(
 
         if drilling_metadata is not None:
             hdus.extend(_drilling_metadata_hdus(drilling_metadata))
+        if error_model:
+            hdus.extend(_error_model_hdus(error_model, galaxy_catalogs, filter_columns))
 
         fits.HDUList(hdus).writeto(output_path, overwrite=overwrite)
         return [output_path]
@@ -885,8 +1584,12 @@ def write_image_set_catalog(
             overwrite=overwrite,
         )
         if drilling_metadata is not None:
+            sidecar_metadata = dict(drilling_metadata[galaxy])
+            galaxy_error_model = _galaxy_error_model(error_model, galaxy)
+            if galaxy_error_model is not None:
+                sidecar_metadata["error_model"] = galaxy_error_model
             sidecar.write_text(
-                json.dumps(drilling_metadata[galaxy], indent=2, sort_keys=True),
+                json.dumps(sidecar_metadata, indent=2, sort_keys=True),
                 encoding="utf-8",
             )
     return targets

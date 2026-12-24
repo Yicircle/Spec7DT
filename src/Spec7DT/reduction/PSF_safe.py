@@ -1624,13 +1624,20 @@ class SafePointSpreadFunction:
             uncertainty[support < 1.0 - config.support_tolerance] = np.nan
         updated_header = header.copy()
         if kernel.shape != (1, 1):
-            from ..division.binning import strip_noise_correlation
+            from ..division.binning import convolve_noise_correlation
 
-            strip_noise_correlation(
+            # Propagate the pixel noise correlation and rewrite the NCORR cards.
+            error_factor = convolve_noise_correlation(
+                image_set,
                 updated_header,
-                f"{galaxy_name}/{observatory}/{band}",
+                kernel,
+                galaxy_name,
+                observatory,
+                band,
                 "the image was convolved with a non-delta PSF-matching kernel",
             )
+            if uncertainty is not None and error_factor != 1.0:
+                uncertainty *= np.float32(error_factor)
         updated_header["PSFMODE"] = ("SAFE", "Spec7DT PSF matching strategy")
         updated_header["PSFIN"] = (result.input_psf.fwhm_arcsec, "Input PSF FWHM [arcsec]")
         updated_header["PSFOUT"] = (result.target_psf.fwhm_arcsec, "Matched PSF FWHM [arcsec]")
