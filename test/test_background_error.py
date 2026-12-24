@@ -166,7 +166,7 @@ def test_real_local_rms_tracks_spatial_noise_variation():
     assert image_set.source == "local_rms"
 
 
-def test_missing_error_file_records_provenance_but_zero_file_is_preserved():
+def test_missing_error_file_records_provenance_and_zero_file_is_reestimated():
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
         missing_path = root / "NGC1-SDSS-g.fits"
@@ -186,13 +186,16 @@ def test_missing_error_file_records_provenance_but_zero_file_is_preserved():
         fits.writeto(supplied_path, np.ones((4, 4), dtype=np.float32))
         fits.writeto(supplied_error, np.zeros((4, 4), dtype=np.float32))
         supplied_set = GalaxyImageSet(auto_ensure_filters=False)
-        supplied_set.add_image(supplied_path)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            supplied_set.add_image(supplied_path)
 
-        np.testing.assert_array_equal(
-            supplied_set.error["NGC2"]["SDSS"]["g"],
-            np.zeros((4, 4), dtype=np.float32),
-        )
-        assert supplied_set.get_error_source("NGC2", "SDSS", "g") == "file"
+        # 0.17.1: an all-zero _err file carries no information; it is ignored
+        # (alert, ERRIGNOR) and the error is re-estimated like a missing file.
+        assert supplied_set.error["NGC2"]["SDSS"]["g"] is None
+        assert supplied_set.get_error_source("NGC2", "SDSS", "g") == "missing"
+        assert supplied_set.header["NGC2"]["SDSS"]["g"]["ERRIGNOR"] == "all zero"
+        assert any("no finite non-zero value" in str(item.message) for item in caught)
 
 
 def test_segmentation_components_are_replaced_by_equal_area_circles():

@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='Spec7DT',
-    version='0.17.0',
+    version='0.17.1.dev0',
     description='Spectral image handling package for 7-Dimensional Telescope users by Won-Hyeong Lee',
     author='Won-Hyeong Lee',
     author_email='wohy1220@gmail.com',
@@ -29,7 +29,7 @@ setup(
     include_package_data=True,
     package_data={
         "Spec7DT": [
-            # "reference/filter_curves/*.dat",
+            "reference/filter_curves/*.dat",
             # "reference/psfs/*.fits",
             "reference/spherex/*/MeanAllPixel/SubChannel17/Band*/*.csv",
             "reference/configs/*.swarp",

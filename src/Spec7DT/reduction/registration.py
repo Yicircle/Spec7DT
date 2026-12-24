@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import shutil
@@ -71,12 +72,15 @@ class Register:
     _WCS_ROUNDTRIP_TOLERANCE_PIXELS = 1.0e-4
 
     @classmethod
-    def register_image_set(cls, image_set, reporter=None) -> dict[str, Path]:
+    def register_image_set(cls, image_set, reporter=None, work_dir=None) -> dict[str, Path]:
         """Register every image currently stored in a ``GalaxyImageSet``.
 
         Each invocation uses an isolated workspace and invokes SWarp exactly once
         per galaxy. Existing files in sibling or legacy SWarp directories are never
-        scanned, selected, renamed, or deleted.
+        scanned, selected, renamed, or deleted. The workspace is
+        ``<work_dir>/SWarp/runs/<run>/<galaxy>``; without ``work_dir`` it is created
+        next to the galaxy's first input image (Spec7DT <= 0.17.0 behaviour), which
+        must then be writable.
 
         Returns
         -------
@@ -96,7 +100,9 @@ class Register:
                 reporter.set_target(
                     f"{galaxy} (SWarp: {len(targets)} images)"
                 )
-            run_dir = cls._create_run_directory(targets[0].source_path, run_id, galaxy)
+            run_dir = cls._create_run_directory(
+                targets[0].source_path, run_id, galaxy, work_dir=work_dir
+            )
             run_directories[galaxy] = run_dir
             input_dir = run_dir / "inputs"
             resample_dir = run_dir / "resampled"
@@ -188,9 +194,12 @@ class Register:
         return f"{timestamp}-{uuid4().hex[:8]}"
 
     @classmethod
-    def _create_run_directory(cls, source_path: Path, run_id: str, galaxy: str) -> Path:
+    def _create_run_directory(
+        cls, source_path: Path, run_id: str, galaxy: str, work_dir=None
+    ) -> Path:
+        root = Path(work_dir).expanduser() if work_dir is not None else source_path.parent
         run_dir = (
-            source_path.parent
+            root
             / "SWarp"
             / "runs"
             / run_id
@@ -215,7 +224,10 @@ class Register:
             source_stem = cls._safe_component(target.source_path.stem)
             observatory = cls._safe_component(target.observatory)
             band = cls._safe_component(target.band)
-            stage_stem = f"{index:04d}-{observatory}-{band}-{source_stem}"
+            # Short staged names: SWarp aborts on file names of 256 characters or more,
+            # and source stems (e.g. SPHEREx cube names) can be ~90 characters long.
+            del source_stem
+            stage_stem = f"{index:04d}-{observatory}-{band}"
             image_path = input_dir / f"{stage_stem}.fits"
 
             image_data = np.asarray(target.data)
@@ -661,9 +673,10 @@ class Register:
             emit_alert(
                 "registration resampled a product that must keep its native grid: "
                 + "; ".join(problems)
-                + ". Its PSF metadata no longer describes the registered image (the "
-                "noise correlation is propagated); make its field contain every other "
-                "image and have the largest pixel scale.",
+                + ". Its PSF metadata no longer describes the registered image, and the "
+                "smoothing of a same-scale sub-pixel resample is NOT included in its noise "
+                "correlation or error map. This is a known limitation of the 0.17 SWarp "
+                "output grid, which is not locked to the product grid.",
                 context=label,
                 dedupe_key=("registration-unresampled", label),
             )
@@ -721,6 +734,28 @@ class Register:
         resample_dir.mkdir(parents=True, exist_ok=True)
         log_file.parent.mkdir(parents=True, exist_ok=True)
 
+        output_argument, resample_argument = str(output), str(resample_dir)
+        input_names = cls._swarp_input_names(input_list)
+        longest = cls._longest_swarp_path(output_argument, resample_argument, input_names, dump_dir)
+        if len(longest) >= cls._SWARP_PATH_LIMIT:
+            # SWarp runs in dump_dir, so paths relative to it are equivalent and shorter.
+            output_argument = os.path.relpath(output, dump_dir)
+            resample_argument = os.path.relpath(resample_dir, dump_dir)
+            if input_argument.startswith("@"):
+                input_argument = "@" + os.path.relpath(input_argument[1:], dump_dir)
+            longest = cls._longest_swarp_path(
+                output_argument, resample_argument, input_names, dump_dir, relative=True
+            )
+            if len(longest) >= cls._SWARP_PATH_LIMIT:
+                raise ValueError(
+                    f"SWarp cannot handle file names of {cls._SWARP_PATH_LIMIT} characters or "
+                    f"more ({len(longest)}: {longest}); use a shorter work directory"
+                )
+            emit_detail(
+                f"SWarp paths shortened to be relative to {dump_dir} "
+                f"(absolute names reach {cls._SWARP_PATH_LIMIT} characters)"
+            )
+
         config_file_resource = resources.files("Spec7DT.reference.configs").joinpath(
             "default.swarp"
         )
@@ -731,9 +766,9 @@ class Register:
                 "-c",
                 str(config_path),
                 "-IMAGEOUT_NAME",
-                str(output),
+                output_argument,
                 "-RESAMPLE_DIR",
-                str(resample_dir),
+                resample_argument,
             ]
 
             command_text = shlex.join(command)
@@ -765,12 +800,48 @@ class Register:
 
                 process.wait()
                 if process.returncode != 0:
+                    log.flush()
                     raise RuntimeError(
                         f"SWarp failed with return code {process.returncode}. "
-                        f"See log: {log_file}"
+                        f"See log: {log_file}. Last log lines:\n{cls._log_tail(log_file)}"
                     )
 
         return command_text
+
+    # SWarp 2.38-2.41 abort ("buffer overflow detected", rc -6) on file names of
+    # 256 characters or more.
+    _SWARP_PATH_LIMIT = 255
+
+    @staticmethod
+    def _swarp_input_names(input_list):
+        if isinstance(input_list, list):
+            return [str(path) for path in input_list]
+        manifest = Path(str(input_list).removeprefix("@"))
+        try:
+            lines = manifest.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        return [line.strip() for line in lines if line.strip()]
+
+    @staticmethod
+    def _longest_swarp_path(output, resample_dir, input_names, dump_dir, relative=False):
+        """Longest file name SWarp will open or write for these arguments."""
+        base = Path(".") if relative else Path(dump_dir)
+        names = [str(output), str(base / "coadd.weight.fits")]
+        for name in input_names:
+            path = Path(name)
+            names.append(str(path if path.is_absolute() or relative else base / path))
+            names.append(str(Path(resample_dir) / f"{path.stem}.resamp.weight.fits"))
+        return max(names, key=len)
+
+    @staticmethod
+    def _log_tail(log_file, lines=15):
+        try:
+            text = Path(log_file).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return f"<log unreadable: {exc}>"
+        tail = [line for line in text.splitlines() if line.strip()][-lines:]
+        return "\n".join(tail)
 
     @classmethod
     def pretrim_for_convolution(

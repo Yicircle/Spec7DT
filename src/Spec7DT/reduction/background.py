@@ -948,9 +948,14 @@ def _poisson_error(
         observatory,
         config,
         invalid=coverage_mask,
+        band=band,
     )
     _write_header_cards(image_set, header, galaxy_name, observatory, band, cards)
     return error, cards
+
+
+# A measured sky correlation with sum(rho) at or below this value is rejected.
+MIN_MEASURED_CORRELATION_SUM = 0.1
 
 
 def _measure_native_correlation(
@@ -995,6 +1000,19 @@ def _measure_native_correlation(
             f"native noise correlation not measured ({exc}); white noise is assumed, "
             "so aperture and binned errors of this band may be too small",
             context=target,
+        )
+        return None
+    total = correlation.total()
+    if not np.isfinite(total) or total <= MIN_MEASURED_CORRELATION_SUM:
+        # A non-positive sum means the measurement collapsed (it would give NaN
+        # aperture and binned errors); never store it.
+        emit_alert(
+            f"measured native noise correlation rejected (sum(rho)={total:.3g} <= "
+            f"{MIN_MEASURED_CORRELATION_SUM}, max_lag={info.get('max_lag')}); white noise is "
+            "assumed, so aperture and binned errors of this band may be too small. "
+            "Give the band's rho with image_set.set_noise_correlation(...).",
+            context=target,
+            dedupe_key=f"noise.measured_rejected.{target}",
         )
         return None
     updated = current.copy() if current is not None else None

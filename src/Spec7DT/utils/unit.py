@@ -5,6 +5,7 @@ from functools import partial
 
 import numpy as np
 from .utility import Observatories, useful_functions
+from .reporting import emit_alert
 
 # Error assigned to pixels without a valid measurement (same as the Gaia-mask fill).
 INVALID_ERROR_FILL = 999.0
@@ -150,6 +151,18 @@ class conversion:
         if conversion_observatory == "7DT":
             zp_keys = normalize_unit_config(unit_config)["7DT"]["zp_keys"]
             zp_key, zp_value = select_zero_point(header, zp_keys)
+            if zp_key != zp_keys[0]:
+                note = (
+                    " ZP_AUTO is fitted on Kron fluxes, so extended emission comes out "
+                    "about 5-14 % too bright compared with ZP_TOT."
+                    if zp_key == "ZP_AUTO" else ""
+                )
+                emit_alert(
+                    f"zero point {zp_keys[0]} is missing or not finite; using {zp_key} "
+                    f"(ZPKEY={zp_key}).{note}",
+                    context=f"{galaxy_name}/{observatory}/{band}",
+                    dedupe_key=f"unit.zp_fallback.{galaxy_name}.{observatory}.{band}",
+                )
             ezp_key, ezp_value = zero_point_error(header, zp_key)
             # Both maps use the same selected key.
             conversion_func = partial(self.SDT, zp_keys=(zp_key,))

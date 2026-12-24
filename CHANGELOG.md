@@ -4,6 +4,82 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [Unreleased] — 0.17.1
+
+0.17.0 on PyPI is to be yanked: its wheel has no bundled filter curves.
+
+### Fixed
+- Filter curves are packaged again (`setup.py` `package_data`, `MANIFEST.in`).
+- 7DT curves: 42 system-throughput curves (filter × optics × camera QE × sky,
+  final_transmission set of 2026-12-24).
+  - The 20 standard medium bands are replaced. Pivot shifts are −16.5…+4.6 Å
+    and |ΔA/A| ≤ 0.25 %.
+  - 22 bands are new: m386 … m661, m375w … m832w, and 7DT u, g, r, i, z.
+  - The 7DT band names are known to the file-name parser.
+- SVO lookup:
+  - Uses `get_filter_list(facility[, instrument])`.
+  - Missing facilities are cached.
+  - One grouped alert replaces the per-band warnings.
+- Loading:
+  - A `NOISECOR` HDU is never taken as the image.
+  - An `_err` file whose shape differs from the image, or that has no finite
+    non-zero value (e.g. WISE w1/w2), is ignored with an alert and
+    `ERRIGNOR`. The error is then re-estimated from the local sky RMS plus the
+    source Poisson term, as for a missing `_err`.
+  - `queryImages` and `queryAllImages` skip `_err`/`_flags` companions and
+    3-D cubes; for cubes the alert points to `querySpherexCube`.
+- A missing packaged PSF library gives an alert instead of
+  `ModuleNotFoundError`.
+- SWarp:
+  - Staged input names are short.
+  - Paths are made relative to the run directory when the longest would reach
+    255 characters; a clear error is raised if they are still too long.
+  - Failures quote the end of the SWarp log.
+- The sub-pixel resample alert no longer claims that the correlation is
+  propagated.
+- Noise correlation:
+  - A sky-measured rho with a non-finite sum or a sum ≤ 0.1 is rejected
+    (alert; white noise).
+  - A bin block factor ≤ 0 is replaced by 1 (alert, `NCORRAP = 1`,
+    `NCORRBAD`); 0.17.0 raised an error.
+  - A non-positive correlated total variance falls back to the white sum
+    (alert).
+  - rho that is not positive definite is still accepted.
+
+### Changed (results)
+- Galactic extinction:
+  - E(B−V) is 0.86 × SFD (`EXTMAP = 'SFDx0.86'`).
+  - A per-galaxy `ebv` in the galaxy metadata overrides it.
+  - Planck is the fallback, with an alert.
+  - 7DT bands are now dereddened.
+  - A 7DT band without a curve uses CCM89 at its nominal wavelength
+    (`EXTCORR = 'approx: …'`, with an alert).
+  - Every band records `EXTCORR`, `EXTEBV`, `EXTMAP` and `EXTAMAG`. Skipped
+    bands give an alert and `EXTCORR = 'none: <reason>'`.
+- See also the `_err` handling under Fixed: all-zero error files are now
+  re-estimated instead of carrying only the calibration floor.
+
+### Added
+- Catalogue metadata: `df.attrs['spec7dt_extinction']`, which
+  `concat_catalogs` merges.
+- `SafePSFConfig.analytic_fallback` (`'alert'` default, `'error'`, `'allow'`).
+  It controls what happens when a band falls back to the header Gaussian PSF.
+- `PipelineOutputConfig.swarp_work_dir` and `register_image_set(work_dir=)`.
+  The default location is unchanged.
+- Effective gain can be overridden per band
+  (`error_model_config={'effective_gain': {'7DT/m650': g}}`). The COMBINET
+  warning shows this fix.
+- An alert when 7DT `ZP_TOT` is missing and `ZP_AUTO` is used.
+- `region_variance(..., clip=True)`.
+
+### Known issues (planned for 0.18)
+- PHANGS-7DT products: `EGAIN` is already the effective gain, but 0.17 scales
+  it by the frame count. This makes bright-pixel Poisson errors 0.22–0.29× the
+  product's. Workaround: give `EGAIN` per band as `effective_gain`.
+- The sky rho measurer (max lag 3) underestimates large-aperture factors.
+- Invalid SWarp pixels (NaN `_err`, non-zero flux) are not yet tracked.
+- Trimming 7DT and SPHEREx to a common size needs an explicit `trim_size`.
+
 ## [0.17.0] — 2026-12-23
 
 ### Added

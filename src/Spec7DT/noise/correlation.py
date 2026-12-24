@@ -441,11 +441,12 @@ def _centred_square(array):
     return np.pad(array, ((pad_y, pad_y), (pad_x, pad_x)))
 
 
-def region_variance(sigma_map, mask, rho) -> float:
+def region_variance(sigma_map, mask, rho, clip=True) -> float:
     """Variance of the sum over ``mask``: ``sum_ij s_i s_j rho(i - j)``.
 
     Pixels with non-finite sigma are excluded. ``rho`` is a NoiseCorrelation or a
-    centred odd square array.
+    centred odd square array. A rho that is not positive definite can give a
+    negative sum; it is clipped at 0 unless ``clip=False``.
     """
     if isinstance(rho, NoiseCorrelation):
         rho = rho.rho
@@ -463,4 +464,5 @@ def region_variance(sigma_map, mask, rho) -> float:
     if rho.size == 1:
         return float(rho.ravel()[0] * np.sum(weights ** 2))
     smoothed = signal.convolve(weights, rho, mode="same")
-    return max(float(np.sum(weights * smoothed)), 0.0)
+    variance = float(np.sum(weights * smoothed))
+    return max(variance, 0.0) if clip else variance

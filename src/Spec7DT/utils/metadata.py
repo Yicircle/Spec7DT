@@ -253,6 +253,14 @@ class GalaxyMetadataResolver:
         self._warn(f"Could not resolve redshift for {galaxy_name}; using NaN.")
         return None
 
+    def get_ebv(self, galaxy_name: str) -> float | None:
+        """Return a user-given Galactic E(B-V) (``galaxy_metadata={gal: {'ebv': x}}``), or None."""
+        record = self.manual.get(galaxy_name)
+        if not isinstance(record, dict):
+            return None
+        value = record.get("ebv")
+        return None if value is None else float(value)
+
     def get_distance(self, galaxy_name: str) -> float | None:
         """Return the preferred NED distance in Mpc, if available."""
         for source in self.config.fallback_order:
@@ -681,11 +689,13 @@ class GalaxyMetadataResolver:
                     coord_value = (record["ra"], record["dec"])
                 redshift_value = record.get("redshift", record.get("z"))
                 distance_value = record.get("distance", record.get("distance_mpc"))
+                ebv_value = record.get("ebv", record.get("E(B-V)"))
             else:
                 continue
 
             if not isinstance(record, dict):
                 distance_value = None
+                ebv_value = None
 
             coord = self._coord_from_value(coord_value)
             if coord is not None:
@@ -698,6 +708,15 @@ class GalaxyMetadataResolver:
             distance = self._distance_from_value(distance_value)
             if distance is not None:
                 normalized_record["distance"] = distance
+
+            if ebv_value is not None:
+                ebv = self._ebv_from_value(ebv_value)
+                if ebv is None:
+                    raise ValueError(
+                        f"galaxy_metadata['{galaxy_name}']['ebv'] must be a finite number >= 0, "
+                        f"got {ebv_value!r}"
+                    )
+                normalized_record["ebv"] = ebv
 
             if normalized_record:
                 normalized[str(galaxy_name)] = normalized_record
@@ -783,6 +802,16 @@ class GalaxyMetadataResolver:
         if not np.isfinite(redshift):
             return None
         return redshift
+
+    @staticmethod
+    def _ebv_from_value(value: Any) -> float | None:
+        try:
+            ebv = float(value)
+        except Exception:
+            return None
+        if not np.isfinite(ebv) or ebv < 0:
+            return None
+        return ebv
 
     def _distance_from_value(self, value: Any) -> float | None:
         if value is None or np.ma.is_masked(value):

@@ -10,7 +10,8 @@ class ErrorModelConfig:
 
     poisson: observatories whose *estimated* error maps get a source Poisson
         term (``True`` for every observatory with a known gain, ``False`` for none).
-    frame_exptime / effective_gain: per-observatory overrides used by the Poisson term.
+    frame_exptime / effective_gain: overrides used by the Poisson term, keyed by
+        observatory (``"7DT"``) or by band (``"7DT/m650"``, which wins).
     calibration_floor: overrides of the default fractional calibration floor,
         ``{observatory: fraction}`` or ``{observatory: {band: fraction}}``. Not
         applied to SPHEREx, whose fractions come from the product (a SPHEREx

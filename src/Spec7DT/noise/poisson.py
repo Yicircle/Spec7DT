@@ -36,7 +36,13 @@ _MEAN_COMBINES = {"MEAN", "AVERAGE", "WEIGHTED"}
 _FILE_CARD = re.compile(r"^FILE\d{4}$")
 
 
-def _lookup(mapping, observatory):
+def _lookup(mapping, observatory, band=None):
+    """Value for ``'<observatory>/<band>'`` (or ``'<observatory>.<band>'``), else ``'<observatory>'``."""
+    if band is not None:
+        for separator in ("/", "."):
+            value = _lookup(mapping, f"{observatory}{separator}{band}")
+            if value is not None:
+                return value
     key = str(observatory).strip().casefold()
     for name, value in dict(mapping or {}).items():
         if str(name).strip().casefold() == key:
@@ -111,7 +117,7 @@ def frame_count(header, exptime, override=None):
     return exptime / t_frame, t_frame, "rule", warning
 
 
-def effective_gain(header, observatory, config=None):
+def effective_gain(header, observatory, config=None, band=None):
     """Return ``(g_eff, n_frames, t_frame, notes)`` for one co-added image.
 
     ``g_eff`` is in e-/ADU of the co-added image, or ``None`` when it cannot be
@@ -125,7 +131,7 @@ def effective_gain(header, observatory, config=None):
     n_frames = t_frame = None
     exptime = _positive(header.get("EXPTIME"))
     if exptime is not None:
-        frame_override = _lookup(config.frame_exptime, observatory)
+        frame_override = _lookup(config.frame_exptime, observatory, band)
         n_frames, t_frame, source, warning = frame_count(header, exptime, frame_override)
         if source == "config":
             notes.append("frame exposure from error_model_config.frame_exptime")
@@ -137,7 +143,7 @@ def effective_gain(header, observatory, config=None):
             notes.append(warning)
             warnings.warn(f"{observatory}: {warning}.", RuntimeWarning, stacklevel=2)
 
-    override = _lookup(config.effective_gain, observatory)
+    override = _lookup(config.effective_gain, observatory, band)
     if override is not None:
         notes.append("effective gain from error_model_config.effective_gain")
         return override, n_frames, t_frame, tuple(notes)
@@ -164,7 +170,15 @@ def effective_gain(header, observatory, config=None):
             "assuming a median combine (2/pi efficiency)"
         )
         notes.append(note)
-        warnings.warn(f"{observatory}: {note}.", RuntimeWarning, stacklevel=2)
+        target = observatory if band is None else f"{observatory}/{band}"
+        warnings.warn(
+            f"{target}: {note}, g_eff = (2/pi) x N x EGAIN. If EGAIN is already the "
+            "effective gain of the coadd (e.g. PHANGS-7DT products), set "
+            f"error_model_config={{'effective_gain': {{'{target}': EGAIN}}}} "
+            f"(or {{'{observatory}': EGAIN}} for every band).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return efficiency * n_frames * egain, n_frames, t_frame, tuple(notes)
 
 
@@ -178,7 +192,7 @@ def poisson_variance(signal, g_eff, invalid=None):
     return variance
 
 
-def add_poisson_term(error, signal, header, observatory, config=None, invalid=None):
+def add_poisson_term(error, signal, header, observatory, config=None, invalid=None, band=None):
     """Add the source Poisson term to an estimated 1-sigma ``error`` map.
 
     Returns ``(error, cards)``. ``cards`` maps header keys (ERRPOIS, GAINEFF,
@@ -188,7 +202,7 @@ def add_poisson_term(error, signal, header, observatory, config=None, invalid=No
     config = ErrorModelConfig.from_value(config)
     if not config.poisson_enabled(observatory):
         return error, {}
-    g_eff, n_frames, _, notes = effective_gain(header, observatory, config)
+    g_eff, n_frames, _, notes = effective_gain(header, observatory, config, band=band)
     if g_eff is None:
         warnings.warn(
             f"{observatory}: source Poisson term skipped ({'; '.join(notes)}); "
@@ -210,7 +224,7 @@ def add_poisson_term(error, signal, header, observatory, config=None, invalid=No
     if n_frames is not None:
         value = int(round(n_frames)) if _is_multiple(n_frames, 1.0) else round(float(n_frames), 4)
         exptime = _positive(header.get("EXPTIME"))
-        source = frame_count(header, exptime, _lookup(config.frame_exptime, observatory))[2]
+        source = frame_count(header, exptime, _lookup(config.frame_exptime, observatory, band))[2]
         label = {"config": "config", "rule": "EXPTIME rule"}.get(source, source)
         cards["NFRAMES"] = (value, f"Frames in the coadd ({label})")
     return combined, cards

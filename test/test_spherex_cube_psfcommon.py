@@ -786,7 +786,13 @@ class ProducerAnswerTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_checkpoint_version_comes_from_the_package(self):
-        self.assertEqual(Spec7DT.version, "0.17.0")
+        setup_py = Path(__file__).resolve().parents[1] / "setup.py"
+        if setup_py.exists():
+            import re
+
+            match = re.search(r"version\s*=\s*['\"]([^'\"]+)['\"]", setup_py.read_text())
+            self.assertIsNotNone(match)
+            self.assertEqual(Spec7DT.version, match.group(1))
         self.assertEqual(_package_version(), Spec7DT.version)
 
 
@@ -1141,7 +1147,11 @@ class GenericChangeTests(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             Register._audit_unresampled(self.image_set, self._registered((0.5, 0.0)))
-        self.assertTrue(any("sub-pixel shift" in str(item.message) for item in caught))
+        messages = [str(item.message) for item in caught if "sub-pixel shift" in str(item.message)]
+        self.assertTrue(messages)
+        # 0.17.1: the alert no longer claims that the noise correlation is propagated.
+        self.assertFalse(any("correlation is propagated" in message for message in messages))
+        self.assertTrue(any("NOT included" in message for message in messages))
 
 
 class _RealCubeMaskChecks:

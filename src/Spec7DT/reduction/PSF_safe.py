@@ -49,7 +49,7 @@ from ..psf.render import (
     singleton_ensemble,
     validate_effective_psf,
 )
-from ..utils.reporting import emit_detail
+from ..utils.reporting import emit_alert, emit_detail
 from ..utils.utility import useful_functions
 from .PSF import PSFConvolutionConfig, PSFConvolutionEngine, PointSpreadFunction
 
@@ -94,6 +94,10 @@ class SafePSFConfig:
     allow_unvalidated_stationary: bool = False
     phase_sampling: Literal["native", "center"] = "native"
     psf_edge_mass_tolerance: float = 1e-4
+    # What to do when every measured or supplied PSF source fails and the model falls
+    # back to a Gaussian built from the header FWHM (no wings): "alert" (default),
+    # "error" (raise), or "allow" (detail message only).
+    analytic_fallback: Literal["alert", "error", "allow"] = "alert"
     negative_peak_tolerance: float = 1e-8
     negative_mass_tolerance: float = 1e-6
     level2_stamp_size: int = 11
@@ -138,6 +142,8 @@ class SafePSFConfig:
             raise ValueError("max_kernel_size must be an odd integer >= 3")
         if self.kernel_solve_binning not in {"auto", "off"}:
             raise ValueError("kernel_solve_binning must be 'auto' or 'off'")
+        if self.analytic_fallback not in {"alert", "error", "allow"}:
+            raise ValueError("analytic_fallback must be 'alert', 'error' or 'allow'")
         if self.max_target_trials < 1:
             raise ValueError("max_target_trials must be positive")
         if self.target_bisection_steps < 0:
@@ -1069,6 +1075,8 @@ class SafePointSpreadFunction:
             )
 
         model = resolved.representative
+        if resolved.provider == "header-analytic-prf":
+            cls._report_analytic_fallback(target, model, resolved.diagnostics, config)
         models = cls._model_tree(image_set)
         models.setdefault(galaxy_name, {}).setdefault(observatory, {})[band] = model
         cls._ensemble_tree(image_set).setdefault(galaxy_name, {}).setdefault(observatory, {})[
@@ -1091,6 +1099,22 @@ class SafePointSpreadFunction:
                 **model.quality,
             },
         )
+
+    @staticmethod
+    def _report_analytic_fallback(target, model, diagnostics, config):
+        reasons = "; ".join(str(item) for item in diagnostics) or "no other PSF source"
+        message = (
+            f"PSF model fell back to a Gaussian from the header FWHM "
+            f"({model.fwhm_arcsec:.3g} arcsec, PSFSRC={model.source}); it has no wings, so "
+            f"PSF matching and large-aperture fluxes can be biased. Rejected sources: {reasons}. "
+            "Supply a PSF model with SafePSFConfig(psf_manifest=...)."
+        )
+        if config.analytic_fallback == "error":
+            raise RuntimeError(f"{target}: {message}")
+        if config.analytic_fallback == "alert":
+            emit_alert(message, context=target, dedupe_key=f"psf.analytic_fallback.{target}")
+        else:
+            emit_detail(f"{target}: {message}")
 
     @classmethod
     def _match_one(cls, model, target_model, native_sampling, config):

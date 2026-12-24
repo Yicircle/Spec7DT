@@ -29,6 +29,23 @@ _DRILL_METADATA_SCHEMA_VERSION = 1
 # Catalogue error model (design section 3). The metadata dict travels in
 # ``df.attrs[ERROR_MODEL_KEY]`` and ``CatalogFrame.filter_metadata[ERROR_MODEL_KEY]``.
 ERROR_MODEL_KEY = "spec7dt_error_model"
+# ``df.attrs[EXTINCTION_KEY]``: Galactic extinction status per galaxy and band,
+# ``{galaxy: {"<obs>.<band>": {"EXTCORR": ..., "EXTEBV": ..., "EXTMAP": ..., "EXTAMAG": ...}}}``.
+EXTINCTION_KEY = "spec7dt_extinction"
+_EXTINCTION_CARDS = ("EXTCORR", "EXTEBV", "EXTMAP", "EXTAMAG")
+
+
+def extinction_metadata(image_set):
+    """Galactic-extinction cards of every band header (bands without EXTCORR are omitted)."""
+    result = {}
+    for galaxy, observatories in getattr(image_set, "header", {}).items():
+        for observatory, bands in observatories.items():
+            for band, header in bands.items():
+                if header is None or "EXTCORR" not in header:
+                    continue
+                entry = {key: header[key] for key in _EXTINCTION_CARDS if key in header}
+                result.setdefault(str(galaxy), {})[f"{observatory}.{band}"] = entry
+    return result
 ERROR_MODEL_VERSION = 1
 ERROR_MODEL_EXTNAME_SUFFIX = "_ERRMODEL"
 # SPHEREx Explanatory Supplement v2.1, Eq. 19: 3% flux-calibration uncertainty.
@@ -195,6 +212,9 @@ class inputGenerator:
         df = df[["id", *renamed_data_columns, "redshift"]]
         df.reset_index(drop=True, inplace=True)
         df.attrs[ERROR_MODEL_KEY] = error_model
+        extinction = extinction_metadata(image_set)
+        if extinction:
+            df.attrs[EXTINCTION_KEY] = extinction
         return df
 
 
@@ -477,19 +497,32 @@ def _is_white(rho):
     return rho.size == 1 or not np.any(np.delete(rho.ravel(), rho.size // 2))
 
 
-def _modelled_total_error(flux, error, pixel_index, shape, band_model, correlated):
+def _modelled_total_error(flux, error, pixel_index, shape, band_model, correlated,
+                          label="total"):
     """Integrated error: hypot(s_T, sqrt(f_p^2 + f_g^2) |F_T|) with correlated s_T."""
     fraction_sq = _systematic_fraction_sq(band_model)
     stat = _recover_statistical_error(flux, error, fraction_sq)
     rho = _band_rho(band_model)
+    white_variance = float(np.nansum(stat ** 2))
+    stat_total = float(np.sqrt(white_variance))
     if correlated and not _is_white(rho):
         ny, nx = (int(value) for value in shape)
         valid = np.isfinite(stat)
         sigma = np.full(ny * nx, np.nan, dtype=np.float64)
         sigma[pixel_index[valid]] = stat[valid]
-        stat_total = float(np.sqrt(region_variance(sigma.reshape(ny, nx), None, rho)))
-    else:
-        stat_total = float(np.sqrt(np.nansum(stat ** 2)))
+        variance = region_variance(sigma.reshape(ny, nx), None, rho, clip=False)
+        if np.isfinite(variance) and (variance > 0 or white_variance == 0):
+            stat_total = float(np.sqrt(max(variance, 0.0)))
+        else:
+            # A rho that is not positive definite (allowed) gave a non-positive
+            # aperture variance: keep the white sum rather than a zero error.
+            emit_alert(
+                f"correlated total variance is {variance:.3g} (rho not positive definite "
+                f"over this region); the white quadrature sum is used instead, so the "
+                "total error may be too small",
+                context=label,
+                dedupe_key=("total-nonpositive-variance", label),
+            )
     flux_total = float(np.nansum(flux))
     sys_total = float(np.sqrt(fraction_sq)) * abs(flux_total)
     return stat_total if sys_total == 0 else float(np.hypot(stat_total, sys_total))
@@ -825,6 +858,7 @@ def add_total_flux_rows(
                     galaxy_model["shape"],
                     band_model,
                     correlated,
+                    label=f"{galaxy}/{column}",
                 )
             elif column in legacy_errors:
                 total_row[column] = float(np.sqrt(np.nansum(values ** 2)))
@@ -871,6 +905,12 @@ def concat_catalogs(catalogs, **concat_kwargs) -> pd.DataFrame:
     catalogs = list(catalogs)
     frames = [getattr(catalog, "data", catalog) for catalog in catalogs]
     result = pd.concat(frames, **concat_kwargs)
+    extinction = {}
+    for frame in frames:
+        for galaxy, bands in dict(getattr(frame, "attrs", {}).get(EXTINCTION_KEY) or {}).items():
+            extinction.setdefault(galaxy, {}).update(bands)
+    if extinction:
+        result.attrs[EXTINCTION_KEY] = extinction
     models = [catalog_error_model(catalog) for catalog in catalogs]
     present = [model for model in models if model]
     if not present:

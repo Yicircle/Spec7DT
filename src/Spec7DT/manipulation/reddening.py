@@ -1,22 +1,111 @@
-import numpy as np
+import re
 import warnings
+
+import numpy as np
 
 from ..handlers.filter_handler import Filters
 from ..utils.utility import useful_functions
 from ..utils.reporting import emit_alert, emit_detail
 
+# Schlafly & Finkbeiner (2011) recalibration of the SFD (1998) E(B-V) map.
+SFD_EBV_SCALE = 0.86
+_NOMINAL_7DT_BAND = re.compile(r"^m(\d{3,4})w?$", re.IGNORECASE)
+
+
 class Reddening:
+    """Galactic (Milky Way) extinction correction with the CCM89 law (R_V = 3.1).
+
+    E(B-V) comes from, in order: a per-galaxy value (``galaxy_metadata={gal: {"ebv": x}}``),
+    0.86 x SFD at the galaxy position, and the Planck map as a last resort (with an alert,
+    because at a galaxy centre it includes the galaxy's own dust). Every band records
+    ``EXTCORR`` (and ``EXTEBV``/``EXTMAP``/``EXTAMAG`` when corrected) in its header.
+    """
+
     def __init__(self):
-        try:
-            from dustmaps.config import config
-            config.reset()
-        except Exception:
-            pass
+        # The dustmaps configuration belongs to the user; it is never reset here.
         self.filter_inst = Filters()
-    
+        self._dust_queries = {}
+
+    @staticmethod
+    def _record(image_set, header, galaxy_name, observatory, band, status, **cards):
+        """Write EXTCORR (+ optional value cards) into the live band header."""
+        if header is None:
+            return
+        try:
+            header["EXTCORR"] = (str(status), "Galactic extinction correction")
+            for key, (value, comment) in cards.items():
+                header[key] = (value, comment)
+        except Exception:
+            return
+        updater = getattr(image_set, "update_header", None)
+        if callable(updater):
+            try:
+                updater(header, galaxy_name, observatory, band)
+            except Exception:
+                pass
+
+    def _skip(self, image_set, header, reason, status, message):
+        emit_alert(
+            f"Galactic extinction NOT corrected: {message}",
+            context=self._target,
+            dedupe_key=f"reddening.skip.{reason}.{self._target}",
+        )
+        self._record(image_set, header, self.obj, self.obs, self.filt, status)
+
+    def _dust_query(self, name):
+        if name not in self._dust_queries:
+            if name == "sfd":
+                from dustmaps.sfd import SFDQuery
+
+                self._dust_queries[name] = SFDQuery()
+            else:
+                from dustmaps.planck import PlanckQuery
+
+                self._dust_queries[name] = PlanckQuery()
+        return self._dust_queries[name]
+
+    def galactic_ebv(self, coords, galaxy_name, metadata_resolver=None):
+        """Return ``(E(B-V), source)`` for a galaxy position.
+
+        ``source`` is ``'manual'``, ``'SFDx0.86'`` or ``'Planck'``. Raises when no map works.
+        """
+        getter = getattr(metadata_resolver, "get_ebv", None)
+        if callable(getter):
+            value = getter(galaxy_name)
+            if value is not None:
+                return float(value), "manual"
+        try:
+            return SFD_EBV_SCALE * float(self._dust_query("sfd")(coords)), "SFDx0.86"
+        except Exception as sfd_exc:
+            sfd_error = sfd_exc
+        ebv = float(self._dust_query("planck")(coords))
+        emit_alert(
+            f"SFD dust map unavailable ({sfd_error}); E(B-V)={ebv:.3f} is taken from the "
+            "Planck map at the galaxy centre, which includes the galaxy's own dust and can "
+            "over-correct. Install the SFD map (dustmaps.sfd.fetch()) or give "
+            f"galaxy_metadata={{'{galaxy_name}': {{'ebv': value}}}}.",
+            context=galaxy_name,
+            dedupe_key=f"reddening.planck_fallback.{galaxy_name}",
+        )
+        return ebv, "Planck"
+
+    @staticmethod
+    def nominal_wavelength(observatory, band):
+        """Return the nominal central wavelength [Angstrom] encoded in a band name, or None.
+
+        Only 7DT names (``m650``, ``m769w``: centre in nm) are interpreted.
+        """
+        if str(observatory).upper() != "7DT":
+            return None
+        match = _NOMINAL_7DT_BAND.match(str(band).strip())
+        if match is None:
+            return None
+        return float(match.group(1)) * 10.0
+
     def dered(self, image_data, header, error_data, galaxy_name, observatory, band, image_set,
               metadata_resolver=None, filter_config=None):
         self.obj, self.obs, self.filt = galaxy_name, observatory, band
+        self._target = f"{galaxy_name}/{observatory}/{band}"
         self.filter_config = filter_config or {}
         coords = useful_functions.get_sky_loc(
             self.obj,
@@ -25,44 +114,65 @@ class Reddening:
             required=False,
         )
         if coords is None:
-            warnings.warn(f"Skipping dereddening for {self.obj}: galaxy coordinate unavailable.")
+            self._skip(image_set, header, "no_coordinate", "none: no galaxy coordinate",
+                       "galaxy coordinate unavailable.")
             return
 
         try:
-            from dustmaps.planck import PlanckQuery
-
-            planck = PlanckQuery()
-            self.ebv = planck(coords)
+            self.ebv, ebv_source = self.galactic_ebv(coords, galaxy_name, metadata_resolver)
         except Exception as exc:
-            warnings.warn(f"Skipping dereddening for {self.obj}: dust map query failed ({exc}).")
+            self._skip(image_set, header, "dust_map", "none: dust map unavailable",
+                       f"dust map query failed ({exc}).")
             return
-        
+
+        status = "CCM89 RV=3.1"
         try:
             wave, resp = self.get_resp_curve()
         except Exception as exc:
-            warnings.warn(
-                f"Skipping dereddening for {self.obj}: filter curve unavailable ({exc})."
+            nominal = self.nominal_wavelength(observatory, band)
+            if nominal is None:
+                self._skip(image_set, header, "no_filter_curve", "none: no filter curve",
+                           f"no filter curve ({exc}).")
+                return
+            emit_alert(
+                f"No filter curve for {observatory}.{band}; Galactic extinction is approximated "
+                f"by CCM89 at the nominal wavelength {nominal:.0f} A (EXTCORR='approx').",
+                context=self._target,
+                dedupe_key=f"reddening.approx.{self._target}",
             )
-            return
-        
+            wave, resp = np.array([nominal]), None
+            status = f"approx: CCM89 RV=3.1 at {nominal:.0f} A"
+
         # Check if filter is valid for CCM98 model
         if (max(wave) > 3.3 * 1e4) | (min(wave) < 9.1 * 1e2):
             emit_alert(
                 "Skipping dereddening because the filter response lies outside "
                 f"the CCM98 range ({min(wave):.1f}–{max(wave):.1f} Angstrom).",
-                context=f"{galaxy_name}/{observatory}/{band}",
+                context=self._target,
                 dedupe_key="reddening.ccm98_range",
             )
+            self._record(image_set, header, galaxy_name, observatory, band,
+                         "none: outside CCM89 range")
             return 0
-        
-        A_mean = self._calculate_mean_extinction(wave, resp)
+
+        if resp is None:
+            red = self.reddening_ccm(wave, ebv=self.ebv, a_v=None, r_v=3.1, model='ccm89')
+            A_mean = float(2.5 * np.log10(red[0]))
+        else:
+            A_mean = self._calculate_mean_extinction(wave, resp)
         deredden_img = image_data * 10 ** (0.4 * A_mean)
         deredden_err = error_data * 10 ** (0.4 * A_mean)
-        
+
         image_set.update_data(deredden_img, galaxy_name, observatory, band)
         image_set.update_error(deredden_err, galaxy_name, observatory, band)
-        
-                
+        self._record(
+            image_set, header, galaxy_name, observatory, band,
+            status,
+            EXTEBV=(float(self.ebv), "Galactic E(B-V) used for the correction"),
+            EXTMAP=(ebv_source, "Source of the Galactic E(B-V)"),
+            EXTAMAG=(float(A_mean), "Band-mean Galactic extinction [mag]"),
+        )
+
     def get_resp_curve(self, verbose=False):
         """Get response curve using the Filters class."""
         

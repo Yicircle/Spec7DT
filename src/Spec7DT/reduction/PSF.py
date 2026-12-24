@@ -907,8 +907,23 @@ class PointSpreadFunction:
     
     @classmethod
     def get_predefined_model(cls, observatory, band):
-        filter_dir = resources.files("Spec7DT.reference.psfs")
-        for filepath in filter_dir.iterdir():
+        """Return the path of a packaged PSF model for (observatory, band), or None.
+
+        The PSF library (``Spec7DT/reference/psfs``) is too large for the wheel; when it is
+        absent a single alert is emitted and None is returned.
+        """
+        try:
+            filter_dir = resources.files("Spec7DT.reference.psfs")
+            entries = list(filter_dir.iterdir())
+        except (ModuleNotFoundError, FileNotFoundError, NotADirectoryError, TypeError) as exc:
+            emit_alert(
+                f"Packaged PSF library Spec7DT/reference/psfs is not installed ({exc}); "
+                "predefined PSF models are unavailable. Copy the library into the package "
+                "or give PSF models explicitly (SafePSFConfig(psf_manifest=...)).",
+                dedupe_key="psf.predefined_library_missing",
+            )
+            return None
+        for filepath in entries:
             if filepath.name.endswith('.fits'):
                 try:
                     with resources.as_file(filepath) as file_path:

@@ -203,6 +203,28 @@ class GalaxyImageSet:
             self._error_source[galaxy_name][observatory][band] = "missing"
         else:
             error_data, _ = self._read_fits_image(err_name)
+            reason = None
+            if np.shape(error_data) != np.shape(image_data):
+                reason = (
+                    f"has shape {np.shape(error_data)}, but the image has {np.shape(image_data)}"
+                )
+                card = "shape mismatch"
+            elif not np.any(np.isfinite(error_data) & (error_data != 0)):
+                reason = "has no finite non-zero value (all zero or NaN)"
+                card = "all zero"
+            if reason is not None:
+                emit_alert(
+                    f"error map {err_name} {reason}; it is ignored and the error is "
+                    f"re-estimated as {_ERROR_ESTIMATE_METHOD}",
+                    context=f"{galaxy_name}/{observatory}/{band}",
+                    dedupe_key=("error-file-ignored", str(err_name)),
+                )
+                header = self._header[galaxy_name][observatory][band]
+                if header is not None:
+                    header["ERRIGNOR"] = (card, "_err file ignored; error re-estimated")
+                self._error[galaxy_name][observatory][band] = None
+                self._error_source[galaxy_name][observatory][band] = "missing"
+                return
             self._error[galaxy_name][observatory][band] = error_data
             self._error_source[galaxy_name][observatory][band] = "file"
 
@@ -335,6 +357,9 @@ class GalaxyImageSet:
         cube_candidates = []
 
         for index, hdu in enumerate(hdul):
+            # A noise-correlation HDU (PHANGS-7DT / Spec7DT checkpoints) is never an image.
+            if str(hdu.header.get("EXTNAME", "")).strip().upper() == "NOISECOR":
+                continue
             data = getattr(hdu, "data", None)
             shape = getattr(data, "shape", None)
             if (
@@ -957,8 +982,19 @@ class GalaxyImageSet:
         )
         
 
+# 7DT filter names (bundled curves: reference/filter_curves/7DT.<band>.dat). Used to parse band
+# names even when a curve cannot be loaded.
+_7DT_BANDS = frozenset(
+    {f"m{wl}" for wl in range(400, 900, 25)}
+    | {"m386", "m438", "m483", "m512", "m534", "m561", "m586", "m615", "m640", "m661"}
+    | {"m375w", "m425w", "m466w", "m692w", "m710w", "m769w", "m832w"}
+    | {"u", "g", "r", "i", "z"}
+)
+
+
 class Parsers:
     _KNOWN_BANDS_BY_OBSERVATORY = {
+        "7DT": set(_7DT_BANDS),
         "GALEX": {"FUV", "NUV"},
         "SDSS": {"u", "g", "r", "i", "z"},
         "PACS": {"blue", "green", "red"},
@@ -1083,6 +1119,34 @@ class Parsers:
         return None
     
 
+# File stems ending with these suffixes are companions of an image, not images.
+# How execute_pipeline() estimates a missing error map (reduction/background.py).
+_ERROR_ESTIMATE_METHOD = (
+    "the local sky RMS (photutils Background2D with 3-sigma clipping; sources are masked "
+    "in the default 'auto' mode; a global 3-sigma-clipped RMS if the local model fails) "
+    "plus the source Poisson term when a gain is known (see BackgroundConfig.error_mode "
+    "and ErrorModelConfig)"
+)
+_AUXILIARY_IMAGE_SUFFIXES = ("_err", "_flags")
+
+
+def _is_auxiliary_image(path):
+    return Path(path).stem.endswith(_AUXILIARY_IMAGE_SUFFIXES)
+
+
+def _is_cube_error(exc):
+    return isinstance(exc, ValueError) and "3-D image cube detected" in str(exc)
+
+
+def _alert_skipped_cube(path):
+    emit_alert(
+        f"skipped 3-D cube {path}: load it with ImageQuery.querySpherexCube() and combine "
+        "the image sets with GalaxyImageSet.append()",
+        context=str(path),
+        dedupe_key=("image_query.cube", str(path)),
+    )
+
+
 class ImageQuery():
     def __init__(self):
         pass    
@@ -1106,12 +1170,17 @@ class ImageQuery():
 
         collisions = {}
         for fits_file in sorted(dir_path.glob(file_pattern)):
+            if _is_auxiliary_image(fits_file):
+                continue
             try:
                 image_set.add_image(fits_file)
             except DuplicateImageError as exc:
                 for key, paths in exc.collisions.items():
                     collisions.setdefault(key, set()).update(paths)
             except Exception as e:
+                if _is_cube_error(e):
+                    _alert_skipped_cube(fits_file)
+                    continue
                 emit_alert(
                     f"Could not process FITS input: {e}",
                     context=str(fits_file),
@@ -1202,13 +1271,17 @@ class ImageQuery():
         
         collisions = {}
         for file in sorted(glob(dir)):
-            if Path(file).stem.endswith("_err"):
+            if _is_auxiliary_image(file):
                 continue
             try:
                 image_set.add_image(file)
             except DuplicateImageError as exc:
                 for key, paths in exc.collisions.items():
                     collisions.setdefault(key, set()).update(paths)
+            except ValueError as exc:
+                if not _is_cube_error(exc):
+                    raise
+                _alert_skipped_cube(file)
         if collisions:
             raise DuplicateImageError(collisions)
             

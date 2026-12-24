@@ -154,16 +154,24 @@ class Bin:
         binned_err = cls.binning_err(error_data, binned_y, binned_x)
         target = f"{galaxy_name}/{observatory}/{band}"
         correlation = stored_noise_correlation(image_set, galaxy_name, observatory, band)
+        invalid_factor = None
         if correlation is not None:
             # Exact factor from the propagated rho (no clipping, no scale check).
             noise_factor = None
             if bin_size > 1 and not correlation.is_white:
                 noise_factor = correlation.block_factor(bin_size)
                 if not (np.isfinite(noise_factor) and noise_factor > 0):
-                    raise ValueError(
-                        f"noise correlation of {target} gives an invalid {bin_size}x{bin_size} "
-                        f"block factor {noise_factor!r}"
+                    # rho need not be positive definite; only a factor that would
+                    # give a zero or NaN error is replaced (by the white value).
+                    emit_alert(
+                        f"noise correlation gives an invalid {bin_size}x{bin_size} block "
+                        f"factor {noise_factor!r}; white noise (factor 1) is used, so the "
+                        "binned errors may be too small",
+                        context=target,
+                        dedupe_key=("ncorr-invalid-block", target, int(bin_size)),
                     )
+                    invalid_factor = noise_factor
+                    noise_factor = 1.0
         else:
             noise_factor = correlated_noise_factor(im_header, bin_size, target)
         if noise_factor is not None:
@@ -181,6 +189,11 @@ class Bin:
                 float(noise_factor),
                 "Applied correlated-noise variance factor",
             )
+            if invalid_factor is not None:
+                header_clean["NCORRBAD"] = (
+                    float(invalid_factor) if np.isfinite(invalid_factor) else str(invalid_factor),
+                    "Invalid rho block factor; white used",
+                )
         wcs_keys = ['CD1_1', 'CD1_2', 'CD2_1', 'CD2_2', 'PC1_1', 'PC1_2', 'PC2_1', 'PC2_2',
                     'CDELT1', 'CDELT2', 'CRVAL1', 'CRVAL2', 'CRPIX1', 'CRPIX2', 'CTYPE1', 'CTYPE2',
                     'CUNIT1', 'CUNIT2', 'RADESYS', 'LONPOLE', 'LATPOLE']

@@ -27,6 +27,9 @@ class PipelineOutputConfig:
     overwrite: bool = False
     save_checkpoints: bool = False
     checkpoint_dir: str | Path | None = None
+    # SWarp workspace root (None: next to the first input image, as before).
+    # Successful runs keep only the manifest and log there; failed runs keep all.
+    swarp_work_dir: str | Path | None = None
 
     @classmethod
     def from_value(cls, value=None):
@@ -59,6 +62,8 @@ class PipelineOutputConfig:
             raise TypeError("checkpoint_dir must be a path-like string, Path, or None")
         if self.checkpoint_dir is not None and not self.save_checkpoints:
             raise ValueError("checkpoint_dir requires save_checkpoints=True")
+        if self.swarp_work_dir is not None and not isinstance(self.swarp_work_dir, (str, Path)):
+            raise TypeError("swarp_work_dir must be a path-like string, Path, or None")
 
     @property
     def resolved_show_plots(self):
@@ -819,6 +824,7 @@ def execute_pipeline(
     
     pipeline_config.enabled("register") and pipeline1.add_image_set_step(
         Register.register_image_set,
+        config={"work_dir": output_config.swarp_work_dir},
         step_name="SWarp Registration",
         step_id="register",
         mutates=("data", "header", "error"),

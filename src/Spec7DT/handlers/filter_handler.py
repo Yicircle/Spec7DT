@@ -16,6 +16,15 @@ from .catalog_adapters import get_catalog_columns
 from ..utils.reporting import emit_alert, emit_detail
 
 
+class SvoSourceNotFound(LookupError):
+    """SVO FPS has no filters for the requested facility or instrument."""
+
+    def __init__(self, source, role="facility"):
+        super().__init__(f"SVO has no filters for {role} '{source}'")
+        self.source = str(source)
+        self.role = str(role)
+
+
 def _get_svo_fps():
     """Import SVO only when a network-backed filter lookup is requested."""
     try:
@@ -112,6 +121,7 @@ class Filters:
     _filters: Dict[str, FilterCurve] = {}
     _predefined_loaded: bool = False
     _failed_remote_filters: set[tuple[str, str, str]] = set()
+    _svo_missing_sources: set[tuple[str, str]] = set()
     _SVO_SOURCE_ALIASES = {
         "SPIRE": ("Herschel", "SPIRE"),
         "PACS": ("Herschel", "PACS"),
@@ -397,12 +407,20 @@ class Filters:
             raise KeyError(f"Previous SVO lookup failed for filter '{facility}.{name}'.")
 
         errors = []
+        not_in_svo = []
         canonical_name = cls._canonical_filter_name(name, facility=facility, instrument=instrument)
         for source_facility, source_instrument, source_name in cls._svo_search_attempts(
             name,
             facility=facility,
             instrument=instrument,
         ):
+            source_key = (
+                ("facility", str(source_facility).lower()) if source_facility
+                else ("instrument", str(source_instrument).lower())
+            )
+            if source_key in cls._svo_missing_sources:
+                not_in_svo.append(str(source_facility or source_instrument))
+                continue
             try:
                 filter_id = cls._search_svo_filter(
                     facility=source_facility,
@@ -418,11 +436,20 @@ class Filters:
                         if warn:
                             warnings.warn(f"Failed to cache filter '{curve.name}': {exc}")
                 return curve
+            except SvoSourceNotFound as exc:
+                cls._svo_missing_sources.add((exc.role, exc.source.lower()))
+                not_in_svo.append(exc.source)
             except Exception as exc:
                 source = ".".join(str(item) for item in (source_facility, source_instrument, source_name) if item)
                 errors.append(f"{source}: {exc}")
 
         cls._failed_remote_filters.add(failure_key)
+        if not errors:
+            sources = ", ".join(dict.fromkeys(not_in_svo))
+            raise KeyError(
+                f"No filter curve for {canonical_name}: not bundled or cached, "
+                f"and SVO has no filters for {sources}."
+            )
         raise KeyError(
             f"Filter '{name}' not found locally/cache and SVO lookup failed. "
             f"Attempts: {'; '.join(errors)}"
@@ -466,9 +493,14 @@ class Filters:
                             raise
                         label = f"{observatory}.{band}"
                         missing.append(label)
-                        if warn:
-                            warnings.warn(f"Filter curve unavailable for {label}: {exc}")
 
+        if missing and warn:
+            emit_alert(
+                f"No filter curve for {len(missing)} band(s): {', '.join(missing)}. "
+                "Galactic extinction of these bands is approximated or skipped (header EXTCORR); "
+                "add curves with Filters.load_filter(path).",
+                dedupe_key="filter.missing_curves." + ",".join(missing),
+            )
         return {"loaded": loaded, "missing": missing}
     
     @classmethod
@@ -494,16 +526,40 @@ class Filters:
         if instrument:
             query_params['instrument'] = instrument
         
+        if not facility and not instrument:
+            raise ValueError("SVO lookup needs a facility or an instrument")
         SvoFps = _get_svo_fps()
+        # astroquery: get_filter_list(facility, *, instrument=None) needs a facility;
+        # instrument-only queries go through data_from_svo. SVO answers an unknown
+        # facility/instrument with IndexError.
         try:
-            filter_list = SvoFps.get_filter_list(**query_params)
-        except IndexError:
-            filter_list = SvoFps.get_filter_list(facility=query_params["facility"])
+            if facility:
+                try:
+                    if instrument:
+                        filter_list = SvoFps.get_filter_list(facility, instrument=instrument)
+                    else:
+                        filter_list = SvoFps.get_filter_list(facility)
+                except IndexError:
+                    if not instrument:
+                        raise SvoSourceNotFound(facility)
+                    try:
+                        filter_list = SvoFps.get_filter_list(facility)
+                    except IndexError:
+                        raise SvoSourceNotFound(facility)
+            else:
+                try:
+                    filter_list = SvoFps.data_from_svo(query={"Instrument": instrument})
+                except IndexError:
+                    raise SvoSourceNotFound(instrument, role="instrument")
+        except SvoSourceNotFound:
+            raise
         except Exception as e:
             raise ValueError(f"SVO query failed: {str(e)}")
-        
+
         if len(filter_list) == 0:
-            raise ValueError(f"No filters found for {query_params}")
+            if facility:
+                raise SvoSourceNotFound(facility)
+            raise SvoSourceNotFound(instrument, role="instrument")
         
         if filter_name:
             filter_name_lower = filter_name.lower()
