@@ -1,6 +1,6 @@
 # Defined before the subpackage imports so modules can read it while the
 # package initialises (e.g. checkpoint manifests).
-version = "0.17.1.dev0"
+version = "0.17.1"
 Version = version
 
 from .utils import *

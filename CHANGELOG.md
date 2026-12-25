@@ -4,7 +4,7 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
-## [Unreleased] — 0.17.1
+## [0.17.1] — 2026-12-25
 
 0.17.0 on PyPI is to be yanked: its wheel has no bundled filter curves.
 
