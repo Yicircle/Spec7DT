@@ -304,6 +304,47 @@ class AnalyticPsfFallbackTests(unittest.TestCase):
                 "G/7DT/m650", self._Model(), diagnostics, SafePSFConfig(analytic_fallback="allow"))
         self.assertEqual(_runtime_messages(caught), [])
 
+    def test_band_without_any_psf_source_alerts_at_extraction(self):
+        image_set = _image_set("TEST", "g", shape=(24, 24))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            product = SafePointSpreadFunction.extract(
+                image_set.data["NGC1"]["TEST"]["g"],
+                image_set.header["NGC1"]["TEST"]["g"],
+                "NGC1", "TEST", "g", image_set,
+            )
+        self.assertEqual(product.metadata["source"], "unavailable")
+        messages = [m for m in _runtime_messages(caught) if "No PSF model is available" in m]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("NGC1/TEST/g", messages[0])
+        self.assertIn("PSFMatchError", messages[0])
+
+
+class HeaderFwhmUnitTests(unittest.TestCase):
+    def test_seeing_in_pixels_is_converted_with_the_pixel_scale(self):
+        # UKIRT J (NGC3627): 4.188264 px at 0.2006 arcsec/px.
+        header = fits.Header()
+        header["CD1_1"] = 2.6035985e-07
+        header["CD1_2"] = -5.572426e-05
+        header["SEEING"] = (4.188264, "Average FWHM (pixels)")
+        self.assertAlmostEqual(PointSpreadFunction.header_fwhm(header), 0.8402, places=3)
+
+    def test_seeing_in_arcsec_or_without_unit_is_kept(self):
+        header = fits.Header()
+        header["CDELT1"] = -0.505 / 3600
+        header["SEEING"] = (1.748898, "SEEING [arcsec]")
+        header["PEEING"] = (3.463164, "SEEING [pixel]")
+        self.assertAlmostEqual(PointSpreadFunction.header_fwhm(header), 1.748898)
+        header["SEEING"] = (2.0, "")
+        self.assertAlmostEqual(PointSpreadFunction.header_fwhm(header), 2.0)
+        self.assertAlmostEqual(PointSpreadFunction.header_fwhm({"SEEING": 2.0}), 2.0)
+
+    def test_peeing_fallback_is_unchanged(self):
+        header = fits.Header()
+        header["CDELT1"] = -0.505 / 3600
+        header["PEEING"] = (3.463164, "SEEING [pixel]")
+        self.assertAlmostEqual(PointSpreadFunction.header_fwhm(header), 3.463164 * 0.505, places=6)
+
 
 class ZeroPointFallbackTests(unittest.TestCase):
     def _convert(self, **cards):

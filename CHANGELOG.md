@@ -45,6 +45,7 @@ with the exact Spec7DT version that wrote them.
   - A non-positive correlated total variance falls back to the white sum
     (alert).
   - rho that is not positive definite is still accepted.
+- The out-of-range dereddening alert names CCM89 (it said "CCM98").
 
 ### Changed (results)
 - Galactic extinction:
@@ -58,6 +59,14 @@ with the exact Spec7DT version that wrote them.
     bands give an alert and `EXTCORR = 'none: <reason>'`.
 - See also the `_err` handling under Fixed: all-zero error files are now
   re-estimated instead of carrying only the calibration floor.
+- Header PSF FWHM: a `SEEING` card whose comment gives the unit as pixels
+  (UKIRT: "Average FWHM (pixels)") is multiplied by the pixel scale. 0.17.0
+  read it as arcsec; for NGC3627, UKIRT J 4.19 px was taken as 4.18″ instead
+  of 0.84″.
+  - UKIRT J and H now get empirical PSFs (0.90″ and 0.94″) instead of
+    Gaussians of 4.18″ and 2.28″.
+  - UKIRT K (1.8 px) is now below `SafePSFConfig.undersampled_fwhm_pixels`
+    (2.0), so it uses the header Gaussian instead of the empirical PSF.
 
 ### Added
 - Provenance of the noise correlation (`Spec7DT.noise.provenance`):
@@ -76,6 +85,10 @@ with the exact Spec7DT version that wrote them.
   `concat_catalogs` merges.
 - `SafePSFConfig.analytic_fallback` (`'alert'` default, `'error'`, `'allow'`).
   It controls what happens when a band falls back to the header Gaussian PSF.
+- An alert at PSF extraction for a band with no PSF model (e.g. SDSS and
+  2MASS without a FWHM card). It gives the reasons and says that PSF
+  matching will stop with `PSFMatchError`; before, the error appeared only at
+  the matching step.
 - `PipelineOutputConfig.swarp_work_dir` and `register_image_set(work_dir=)`.
   The default location is unchanged.
 - Effective gain can be overridden per band
@@ -91,6 +104,10 @@ with the exact Spec7DT version that wrote them.
 - The sky rho measurer (max lag 3) underestimates large-aperture factors.
 - Invalid SWarp pixels (NaN `_err`, non-zero flux) are not yet tracked.
 - Trimming 7DT and SPHEREx to a common size needs an explicit `trim_size`.
+- When a band fails PSF matching, every trial of the safety-sigma search
+  solves all bands again. On NGC3627 (20 7DT bands and 98 SPHEREx planes), a
+  band that never passes costs about 4.8 h before `PSFMatchError`. The real
+  data pass at the first trial.
 
 ## [0.17.0] — 2026-12-23
 

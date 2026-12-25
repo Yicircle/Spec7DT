@@ -398,15 +398,34 @@ class PointSpreadFunction:
             return False
         return np.isfinite(value) and value > 0
 
+    @staticmethod
+    def _card_in_pixels(header, key):
+        """True when a card's comment gives its unit as pixels (e.g. 'Average FWHM (pixels)')."""
+        try:
+            comment = header.comments[key]
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            return False
+        text = str(comment or "").casefold()
+        return "pix" in text and "arcsec" not in text and "arc sec" not in text
+
     @classmethod
     def header_fwhm(cls, header):
+        """FWHM in arcsec from SEEING (or PEEING x pixel scale), or ``None``.
+
+        SEEING is taken as arcsec unless its comment gives the unit as pixels
+        (UKIRT: 'Average FWHM (pixels)'); then it is multiplied by the pixel scale.
+        """
+        pixel_scale = useful_functions.get_pixel_scale(header)
         for key in ("SEEING", "HIERARCH SEEING"):
             value = header.get(key)
             if cls._valid_fwhm(value):
+                if cls._card_in_pixels(header, key):
+                    if cls._valid_fwhm(pixel_scale):
+                        return float(value) * float(pixel_scale)
+                    continue
                 return float(value)
 
         peeing = header.get("PEEING")
-        pixel_scale = useful_functions.get_pixel_scale(header)
         if cls._valid_fwhm(peeing) and cls._valid_fwhm(pixel_scale):
             return float(peeing) * float(pixel_scale)
         return None

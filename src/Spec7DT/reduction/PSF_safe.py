@@ -1067,6 +1067,13 @@ class SafePointSpreadFunction:
         if resolved is None:
             reason = "; ".join(failures) or "no reliable PSF source"
             cls._failure_tree(image_set)[target] = reason
+            emit_alert(
+                f"No PSF model is available ({reason}). PSF matching will stop with "
+                "PSFMatchError unless a PSF is supplied with SafePSFConfig(psf_manifest=...) "
+                "or this band is removed.",
+                context=target,
+                dedupe_key=f"psf.unavailable.{target}",
+            )
             image_set.psf = (galaxy_name, observatory, band, np.nan)
             return AnalysisProduct(
                 kind="psf",

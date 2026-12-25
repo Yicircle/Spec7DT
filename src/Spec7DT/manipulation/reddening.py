@@ -143,13 +143,13 @@ class Reddening:
             wave, resp = np.array([nominal]), None
             status = f"approx: CCM89 RV=3.1 at {nominal:.0f} A"
 
-        # Check if filter is valid for CCM98 model
+        # Check if filter is valid for the CCM89 model
         if (max(wave) > 3.3 * 1e4) | (min(wave) < 9.1 * 1e2):
             emit_alert(
                 "Skipping dereddening because the filter response lies outside "
-                f"the CCM98 range ({min(wave):.1f}–{max(wave):.1f} Angstrom).",
+                f"the CCM89 range ({min(wave):.1f}–{max(wave):.1f} Angstrom).",
                 context=self._target,
-                dedupe_key="reddening.ccm98_range",
+                dedupe_key="reddening.ccm89_range",
             )
             self._record(image_set, header, galaxy_name, observatory, band,
                          "none: outside CCM89 range")
