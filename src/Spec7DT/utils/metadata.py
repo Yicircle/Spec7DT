@@ -718,9 +718,61 @@ class GalaxyMetadataResolver:
                     )
                 normalized_record["ebv"] = ebv
 
+            if isinstance(record, dict):
+                ellipse = self._sky_ellipse_from_record(galaxy_name, record)
+                if ellipse is not None:
+                    normalized_record["sky_ellipse"] = ellipse
+
             if normalized_record:
                 normalized[str(galaxy_name)] = normalized_record
         return normalized
+
+    _ELLIPSE_KEYS = {
+        "r25_arcsec": ("r25_arcsec", "r25"),
+        "pa_deg": ("pa_deg", "pa"),
+        "axis_ratio": ("axis_ratio", "ba", "b/a"),
+        "sky_r0": ("sky_r0", "r0"),
+    }
+
+    @classmethod
+    def _sky_ellipse_from_record(cls, galaxy_name, record):
+        """R25 ellipse of a galaxy_metadata record (0.18), or ``None`` when not given."""
+        values = {}
+        for name, aliases in cls._ELLIPSE_KEYS.items():
+            for alias in aliases:
+                if record.get(alias) is not None:
+                    values[name] = record[alias]
+                    break
+        if not values:
+            return None
+        required = ("r25_arcsec", "pa_deg", "axis_ratio")
+        missing = [name for name in required if name not in values]
+        if missing:
+            raise ValueError(
+                f"galaxy_metadata['{galaxy_name}'] gives part of the R25 ellipse; also give "
+                f"{', '.join(missing)}"
+            )
+        try:
+            ellipse = {name: float(value) for name, value in values.items()}
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"galaxy_metadata['{galaxy_name}'] R25 ellipse: {exc}") from exc
+        if not (np.isfinite(ellipse["r25_arcsec"]) and ellipse["r25_arcsec"] > 0):
+            raise ValueError(f"galaxy_metadata['{galaxy_name}']['r25_arcsec'] must be positive")
+        if not (np.isfinite(ellipse["axis_ratio"]) and 0 < ellipse["axis_ratio"] <= 1):
+            raise ValueError(f"galaxy_metadata['{galaxy_name}']['axis_ratio'] must lie in (0, 1]")
+        if not np.isfinite(ellipse["pa_deg"]):
+            raise ValueError(f"galaxy_metadata['{galaxy_name}']['pa_deg'] must be finite")
+        if "sky_r0" in ellipse and not (np.isfinite(ellipse["sky_r0"]) and ellipse["sky_r0"] > 0):
+            raise ValueError(f"galaxy_metadata['{galaxy_name}']['sky_r0'] must be positive")
+        return ellipse
+
+    def get_sky_ellipse(self, galaxy_name: str) -> dict[str, float] | None:
+        """R25 ellipse given in ``galaxy_metadata`` (``r25_arcsec``, ``pa_deg``, ``axis_ratio``,
+        optional ``sky_r0``), or ``None``. PA is east of north."""
+        record = self.manual.get(galaxy_name)
+        if not isinstance(record, dict) or not record.get("sky_ellipse"):
+            return None
+        return dict(record["sky_ellipse"])
 
     def _record_coord(self, record: dict[str, Any] | None) -> tuple[float, float] | None:
         if not record:

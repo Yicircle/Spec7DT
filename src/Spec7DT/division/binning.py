@@ -3,6 +3,7 @@ import re
 import numpy as np
 from astropy.wcs import WCS
 from ..utils.utility import useful_functions
+from ..utils.effective_wavelength import bin_wavelength_maps
 from ..utils.reporting import emit_alert, emit_detail
 from ..utils.unit import INVALID_ERROR_FILL
 
@@ -157,6 +158,10 @@ class Bin:
         binned_img = cls.binning(image_data, binned_y, binned_x)
         binned_err = cls.binning_err(error_data, binned_y, binned_x)
         target = f"{galaxy_name}/{observatory}/{band}"
+        # Flux-weighted effective wavelength of each bin for SPHEREx cube planes (0.18, 14a).
+        bin_wavelength_maps(
+            image_set, galaxy_name, observatory, band, image_data, im_header, bin_size
+        )
         correlation = stored_noise_correlation(image_set, galaxy_name, observatory, band)
         invalid_factor = None
         if correlation is not None:
@@ -229,6 +234,7 @@ class Bin:
         updated_header["NAXIS1"] = binned_x
         updated_header["NAXIS2"] = binned_y
         updated_header["NBININV"] = (n_invalid_bins, "Bins with an invalid native pixel")
+        updated_header["BINSIZE"] = (int(bin_size), "Spec7DT bin size (pixels per side)")
         if correlation is not None and bin_size > 1:
             # Cards for the binned grid (the native-pixel cards were removed above).
             store_noise_correlation(

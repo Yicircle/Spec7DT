@@ -645,6 +645,16 @@ def execute_pipeline(
     )
     background_config = BackgroundConfig.from_value(background_config)
     error_model_config = ErrorModelConfig.from_value(error_model_config)
+    if error_model_config.any_background_term and (
+        background_config.residual_region != "r25"
+        or not background_config.post_residual
+        or background_config.legacy_only
+    ):
+        raise ValueError(
+            "ErrorModelConfig.background_term measures sigma_b in the sky beyond r0 R25, so it "
+            "needs BackgroundConfig(residual_region='r25') with post_residual=True and a "
+            "non-legacy mode"
+        )
     unit_config = normalize_unit_config(unit_config)
     output_config = PipelineOutputConfig.from_value(output_config)
     if output_config.pdf_path is not None and not isinstance(plot_step, dict):
@@ -889,15 +899,22 @@ def execute_pipeline(
         product_kind="cutout_shape",
     )
 
+    # The 'r25' sky region (0.18) needs neither the background nor the cutout step.
+    sky_region_residual = background_config.residual_region == "r25"
     if (
-        pipeline_config.enabled("background")
-        and pipeline_config.enabled("cutout")
+        (
+            sky_region_residual
+            or (pipeline_config.enabled("background") and pipeline_config.enabled("cutout"))
+        )
         and background_config.post_residual
         and not background_config.legacy_only
     ):
         pipeline1.add_image_set_step(
             residualBackgroundSubtraction,
-            config={"background_config": background_config},
+            config={
+                "background_config": background_config,
+                "error_model_config": error_model_config,
+            },
             step_name="Residual Background",
             step_id="residual_background",
             mutates=("data", "header"),

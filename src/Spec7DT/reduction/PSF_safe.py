@@ -129,7 +129,11 @@ class SafePSFConfig:
     kernel_edge_tolerance: float = 1e-4
     encircled_energy_tolerance: float = 0.01
     l1_tolerance: float = 0.02
-    support_tolerance: float = 1e-6
+    # An output pixel is NaN (flux and error) when more than this fraction of
+    # the |kernel| weight falls on invalid input (NaN flux, or an error that is
+    # NaN or <= 0) or outside the image. 0.18 (form 2, item 4): 1 %; it was
+    # 1e-6, which invalidated the whole kernel footprint around every hole.
+    support_tolerance: float = 0.01
 
     def __post_init__(self):
         if self.measurement_region not in {"pretrim", "full"}:
@@ -194,6 +198,8 @@ class SafePSFConfig:
         ):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")
+        if not self.support_tolerance < 1:
+            raise ValueError("support_tolerance must lie in (0, 1)")
         object.__setattr__(self, "pretrim_fov", _normalize_fov(self.pretrim_fov))
         object.__setattr__(self, "kernel_regularization", regularization)
         object.__setattr__(self, "use_gpu", bool(self.use_gpu))
@@ -455,11 +461,58 @@ def _worst_metrics(per_sample):
     return metrics
 
 
+# Retry of a binned solve whose largest kernel still has too much edge mass (0.18).
+# Targets with an extended wing (a core plus an r^-n halo) need kernels
+# that reach the target's support, far beyond the Gaussian-equivalent estimate.
+# The retry sizes the kernel from that support (SUPPORT_OUTSIDE_MASS, margin
+# SUPPORT_MARGIN), may exceed max_kernel_size up to 2 * max_kernel_size + 1
+# binned pixels, keeps the binning factor if it can, and removes the solver's
+# flat floor (the median of the kernel edge) before the QC. Solves that pass
+# without the retry are unchanged.
+SUPPORT_OUTSIDE_MASS = 1e-6
+SUPPORT_MARGIN = 1.1
+MAX_SOLVE_BINNING = 15
+
+
+def _support_radius(array, outside_mass=SUPPORT_OUTSIDE_MASS):
+    """Radius [px] outside which less than ``outside_mass`` of ``array`` lies."""
+    array = np.maximum(np.asarray(array, dtype=float), 0.0)
+    total = float(np.sum(array, dtype=np.float64))
+    if not total > 0:
+        return 0.0
+    y, x = _centered_coordinates(array.shape)
+    radius = np.hypot(x, y).ravel()
+    order = np.argsort(radius, kind="stable")
+    outside = 1.0 - np.cumsum(array.ravel()[order], dtype=np.float64) / total
+    index = int(np.argmax(outside < outside_mass))
+    return float(radius[order][index])
+
+
+def _remove_kernel_floor(kernel):
+    """Kernel minus the median of its edge (the solver's flat floor), or ``(None, 0)``."""
+    kernel = np.asarray(kernel, dtype=float)
+    if kernel.shape[0] < 3 or kernel.shape[1] < 3:
+        return None, 0.0
+    edge = np.zeros(kernel.shape, dtype=bool)
+    edge[[0, -1], :] = True
+    edge[:, [0, -1]] = True
+    floor = float(np.median(kernel[edge]))
+    if not floor > 0:
+        return None, 0.0
+    cleaned = np.maximum(kernel - floor, 0.0)
+    total = float(np.sum(cleaned, dtype=np.float64))
+    if not total > 0:
+        return None, 0.0
+    return cleaned / total, floor
+
+
 def _binned_kernel_match(sources, targets, weights, required_size, max_size, config):
     """Solve an oversized matching kernel on a binned grid and verify it natively.
 
     Returns ``(kernel, matched_mean, target_mean, metrics)`` on the native grid.
     Raises :class:`KernelSizeError` when no binned solve can fit the kernel.
+    When even the largest kernel fails QC with too much mass on its edge, one
+    retry sizes the kernel from the target's support (0.18).
     """
     if config.kernel_solve_binning == "off":
         raise KernelSizeError(
@@ -468,13 +521,67 @@ def _binned_kernel_match(sources, targets, weights, required_size, max_size, con
         )
     factor = int(np.ceil(required_size / max_size))
     factor += 1 - factor % 2
+    status, best, coarse_max, edge_at_max = _binned_kernel_attempt(
+        sources, targets, weights, required_size, factor, config
+    )
+    if status == "ok":
+        return best
+    if edge_at_max >= config.kernel_edge_tolerance:
+        support = max(_support_radius(target) for target in targets)
+        needed = 2 * int(np.ceil(SUPPORT_MARGIN * support)) + 1
+        limit = 2 * int(config.max_kernel_size) + 1
+        retry_factor = factor
+        while retry_factor <= MAX_SOLVE_BINNING:
+            stamp = min(_bin_psf_centered(sources[0], retry_factor).shape)
+            coarse_needed = int(np.ceil(needed / retry_factor))
+            coarse_needed += 1 - coarse_needed % 2
+            if coarse_needed <= min(limit, stamp):
+                break
+            retry_factor += 2
+        if retry_factor <= MAX_SOLVE_BINNING:
+            emit_detail(
+                f"Binned PSF kernel reached {coarse_max} px on a {factor}x grid with edge mass "
+                f"{edge_at_max:.3g}; retrying with the target support ({support:.4g} px): "
+                f"{coarse_needed} px or more on a {retry_factor}x grid"
+            )
+            status, retry_best, _, _ = _binned_kernel_attempt(
+                sources, targets, weights, needed, retry_factor, config,
+                size_limit=limit, floor_fallback=True,
+            )
+            if status == "ok":
+                return retry_best
+            if retry_best is not None and retry_best[3]["l1_error"] < best[3]["l1_error"]:
+                best = retry_best
+                factor = retry_factor
+    raise RuntimeError(
+        f"positive kernel solved on a {factor}x binned grid did not pass native QC: "
+        + ", ".join(
+            f"{key}={value:.4g}"
+            for key, value in best[3].items()
+            if isinstance(value, (int, float, np.number))
+        )
+    )
+
+
+def _binned_kernel_attempt(
+    sources, targets, weights, required_size, factor, config, *, size_limit=None,
+    floor_fallback=False,
+):
+    """One binned solve.
+
+    Returns ``(status, payload, coarse_max, edge_at_max)``: ``("ok", candidate, ...)``
+    or ``("failed", best, ...)`` with the smallest edge mass of the largest kernels.
+    ``size_limit`` replaces ``max_kernel_size``; with ``floor_fallback`` a kernel
+    that fails QC with edge mass is checked again without its flat floor.
+    """
     coarse_sources = [_bin_psf_centered(item, factor) for item in sources]
     coarse_targets = [_bin_psf_centered(item, factor) for item in targets]
     coarse_sources = [item / np.sum(item, dtype=np.float64) for item in coarse_sources]
     coarse_targets = [item / np.sum(item, dtype=np.float64) for item in coarse_targets]
     coarse_required = int(np.ceil(required_size / factor))
     coarse_required += 1 - coarse_required % 2
-    coarse_max = min(config.max_kernel_size, min(coarse_sources[0].shape))
+    limit = config.max_kernel_size if size_limit is None else int(size_limit)
+    coarse_max = min(limit, min(coarse_sources[0].shape))
     coarse_max -= 1 - coarse_max % 2
     if coarse_required > coarse_max:
         raise KernelSizeError(
@@ -485,7 +592,10 @@ def _binned_kernel_match(sources, targets, weights, required_size, max_size, con
     weights = np.asarray(weights, dtype=float)
     weights = weights / np.sum(weights)
     best = None
-    for size in range(coarse_required, coarse_max + 1, 4):
+    sizes = list(range(coarse_required, coarse_max + 1, 4))
+    edge_at_max = np.inf
+    for size in sizes:
+        at_max = size == sizes[-1]
         for regularization in config.kernel_regularization:
             if len(coarse_sources) == 1:
                 coarse_kernel, coarse_matched = _solve_kernel(
@@ -500,6 +610,28 @@ def _binned_kernel_match(sources, targets, weights, required_size, max_size, con
                 _kernel_metrics(coarse_kernel, matched, target)
                 for matched, target in zip(coarse_matched, coarse_targets)
             ])
+            if at_max:
+                edge_at_max = min(edge_at_max, coarse_metrics["kernel_edge_mass"])
+            floor = 0.0
+            if (
+                floor_fallback
+                and not _passes_qc(coarse_metrics, config)
+                and coarse_metrics["kernel_edge_mass"] >= config.kernel_edge_tolerance
+            ):
+                cleaned, floor = _remove_kernel_floor(coarse_kernel)
+                if cleaned is not None:
+                    cleaned_matched = []
+                    for source in coarse_sources:
+                        matched = np.maximum(fftconvolve(source, cleaned, mode="same"), 0.0)
+                        cleaned_matched.append(matched / np.sum(matched, dtype=np.float64))
+                    cleaned_metrics = _worst_metrics([
+                        _kernel_metrics(cleaned, matched, target)
+                        for matched, target in zip(cleaned_matched, coarse_targets)
+                    ])
+                    if _passes_qc(cleaned_metrics, config):
+                        coarse_kernel, coarse_metrics = cleaned, cleaned_metrics
+                    else:
+                        floor = 0.0
             if not _passes_qc(coarse_metrics, config):
                 if best is None or coarse_metrics["l1_error"] < best[3]["l1_error"]:
                     coarse_metrics.update({"solve_binning": float(factor), "kernel_size": float(size)})
@@ -521,21 +653,16 @@ def _binned_kernel_match(sources, targets, weights, required_size, max_size, con
                 "binned_kernel_size": float(size),
                 "ensemble_size": float(len(sources)),
             })
+            if floor:
+                metrics["kernel_floor_removed"] = float(floor * coarse_kernel.size)
             matched_mean = sum(weight * item for weight, item in zip(weights, matched_items))
             target_mean = sum(weight * item for weight, item in zip(weights, targets))
             candidate = (kernel.astype(np.float32), matched_mean, target_mean, metrics)
             if _passes_qc(metrics, config):
-                return candidate
+                return "ok", candidate, coarse_max, edge_at_max
             if best is None or metrics["l1_error"] < best[3]["l1_error"]:
                 best = candidate
-    raise RuntimeError(
-        f"positive kernel solved on a {factor}x binned grid did not pass native QC: "
-        + ", ".join(
-            f"{key}={value:.4g}"
-            for key, value in best[3].items()
-            if isinstance(value, (int, float, np.number))
-        )
-    )
+    return "failed", best, coarse_max, edge_at_max
 
 
 class _KernelOperator(LinearOperator):
@@ -1849,13 +1976,21 @@ class SafePointSpreadFunction:
             image_set.update_error(trim_error, galaxy_name, observatory, band)
 
     @staticmethod
-    def _strict_convolve(engine, array, kernel, tolerance):
+    def _missing_weight(engine, valid, kernel):
+        """Fraction of the |kernel| weight on invalid input or outside the image."""
+        weights = np.abs(np.asarray(kernel, dtype=np.float64))
+        weights = (weights / weights.sum()).astype(np.float32)
+        return 1.0 - engine.convolve(np.asarray(valid, dtype=np.float32), weights)
+
+    @classmethod
+    def _strict_convolve(cls, engine, array, kernel, tolerance, valid=None):
+        """Convolve the valid pixels; NaN where their |kernel| weight misses more than ``tolerance``."""
         array = np.asarray(array)
-        finite = np.isfinite(array)
-        clean = np.where(finite, array, 0.0).astype(np.float32, copy=False)
+        if valid is None:
+            valid = np.isfinite(array)
+        clean = np.where(valid, array, 0.0).astype(np.float32, copy=False)
         result = engine.convolve(clean, kernel)
-        support = engine.convolve(finite.astype(np.float32), kernel)
-        result[support < 1.0 - tolerance] = np.nan
+        result[cls._missing_weight(engine, valid, kernel) > tolerance] = np.nan
         return result
 
     @classmethod
@@ -1877,23 +2012,40 @@ class SafePointSpreadFunction:
         result = cls._match_tree(image_set)[galaxy_name][observatory][band]
         engine = convolution_engine or PSFConvolutionEngine(config.convolution_config())
         kernel = np.asarray(result.kernel, dtype=np.float32)
-        science = cls._strict_convolve(engine, image_data, kernel, config.support_tolerance)
-        uncertainty = None
+        image = np.asarray(image_data)
+        valid = np.isfinite(image)
+        error = None
         if error_data is not None:
             error = np.asarray(error_data)
-            if error.shape != np.shape(image_data):
+            if error.shape != image.shape:
                 raise ValueError("Science and STD error map shapes do not match")
             if np.any(np.isfinite(error) & (error < 0)):
                 raise ValueError("STD error map contains finite negative values")
-            # A zero error (e.g. the coverage gaps of an estimated map) is not a
-            # measurement: it counts as missing support, like NaN (0.18, P3).
+            # An error that is NaN or 0 marks an invalid pixel (e.g. PHANGS-7DT
+            # ERRNAN='weight<=0', whose maskfilled flux is not used; coverage gaps
+            # of an estimated map), like a NaN flux (0.18, P3).
             with np.errstate(invalid="ignore"):
-                finite = np.isfinite(error) & (error > 0) & np.isfinite(image_data)
-            variance = np.where(finite, error.astype(float) ** 2, 0.0).astype(np.float32)
+                valid &= np.isfinite(error) & (error > 0)
+        # One mask for flux and error: NaN where invalid input carries more than
+        # support_tolerance of the |kernel| weight (0.18, form 2 item 4).
+        invalid_output = cls._missing_weight(engine, valid, kernel) > config.support_tolerance
+        science = engine.convolve(np.where(valid, image, 0.0).astype(np.float32), kernel)
+        science[invalid_output] = np.nan
+        uncertainty = None
+        if error is not None:
+            variance = np.where(valid, error.astype(float) ** 2, 0.0).astype(np.float32)
             convolved_variance = engine.convolve(variance, kernel ** 2)
-            support = engine.convolve(finite.astype(np.float32), kernel)
             uncertainty = np.sqrt(np.maximum(convolved_variance, 0.0)).astype(np.float32)
-            uncertainty[support < 1.0 - config.support_tolerance] = np.nan
+            uncertainty[invalid_output] = np.nan
+        n_invalid_input = int(valid.size - np.count_nonzero(valid))
+        n_invalid_output = int(np.count_nonzero(invalid_output))
+        if n_invalid_input or n_invalid_output:
+            emit_detail(
+                f"PSF convolution {galaxy_name}/{observatory}/{band}: {n_invalid_input} invalid "
+                f"input pixels; {n_invalid_output} output pixels are NaN (invalid input or the "
+                f"image edge above {100 * config.support_tolerance:g} % of the |kernel| weight)"
+            )
+        del valid, invalid_output
         updated_header = header.copy()
         if kernel.shape != (1, 1):
             from ..division.binning import convolve_noise_correlation
@@ -1917,6 +2069,10 @@ class SafePointSpreadFunction:
         updated_header["PSFEE"] = (result.metrics["ee_max_error"], "PSF encircled-energy error")
         updated_header["PSFL1"] = (result.metrics["l1_error"], "Normalized PSF L1 error")
         updated_header["PSFMATCH"] = (True, "Image was PSF matched")
+        updated_header["PSFINVTL"] = (
+            float(config.support_tolerance), "Max |kernel| weight on invalid input"
+        )
+        updated_header["NPSFINV"] = (n_invalid_output, "Output px NaN from invalid input/edge")
         if config.pretrim_fov is not None:
             center = useful_functions.get_sky_loc(
                 galaxy_name,

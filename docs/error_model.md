@@ -91,6 +91,7 @@ config = ErrorModelConfig(
     effective_gain={},                    # e.g. {"7DT": 27.3}: e-/ADU of the coadd
     measure_correlation=("7DT",),         # measure native pixel correlation on sky; False: off
     correlation_max_lag=20,               # lags measured (pixels; 3 before 0.18)
+    background_term=False,                # e.g. ("7DT",): sky background term (0.18, opt-in)
 )
 ```
 
@@ -146,10 +147,14 @@ g_eff = c · N · EGAIN
 
 * `N`, the number of combined frames, in this order:
   1. `EXPTIME / frame_exptime[observatory]` when set by the user;
-  2. the header: `NCOMBINE`, else the number of SWarp `FILEnnnn` cards
-     (one per input frame, written by `WRITE_FILEINFO`);
+  2. the header: `NCOMBINE`, else the number of `IMGnnnnn` cards (one per
+     frame in PHANGS-7DT products, 0.18), else the number of SWarp `FILEnnnn`
+     cards (one per input frame, written by `WRITE_FILEINFO`);
   3. the `EXPTIME` rule: 100 s frames when `EXPTIME` is a multiple of 100 s,
-     else 60 s when it is a multiple of 60 s, else 100 s with a warning.
+     else 60 s when it is a multiple of 60 s, else 100 s. Since 0.18 the rule
+     always warns when its count sets `g_eff`, because frame exposures can be
+     mixed (PHANGS-7DT coadds have 60 s, 100 s and 61–84 s frames). NGC 3627
+     m500 has 7200 s from 120 × 60 s, where the rule gives 72 × 100 s.
 
   The header count matters: the NGC 3627 7DT coadds are built from 60 s frames
   in every band (`EXPTIME / N_FILE = 60`), but seven of them (m400, m475, m575,
@@ -162,7 +167,10 @@ g_eff = c · N · EGAIN
 * `effective_gain[observatory]` replaces `g_eff` directly. Without a usable
   gain the term is skipped with a warning.
 * Header cards: `ERRPOIS = T`, `GAINEFF` (e-/ADU) and `NFRAMES` (its comment names
-  the source: `NCOMBINE`, `FILE cards`, `config` or `EXPTIME rule`).
+  the source: `NCOMBINE`, `IMG cards`, `FILE cards`, `config` or `EXPTIME rule`).
+* An estimated error map has no 1/weight term, so it does not follow depth
+  changes between pixels (coadd edges, dithers). The loader warning for a
+  missing or ignored `_err` file says so.
 
 Bands with a provided error map are not changed.
 
@@ -237,7 +245,7 @@ It stays invalid through the pipeline; the floor is never added to it.
 
 | stage | invalid pixel | record |
 |---|---|---|
-| PSF convolution | error NaN wherever the kernel touches one | – |
+| PSF convolution | flux and error NaN where invalid input (or the image edge) carries more than `SafePSFConfig.support_tolerance` (1 %) of the \|kernel\| weight; the flux of invalid pixels is not used | `PSFINVTL`, `NPSFINV` |
 | registration (SWarp) | flux and error NaN | `REGVALID`, `NREGINV` |
 | unit conversion | flux 0, error 999 | `NINVALID`, `NERRLE0` |
 | binning | bin error ≥ 999 (NaN stays NaN); flux = sum of the valid pixels | `NBININV` |
@@ -253,13 +261,91 @@ input:
   renormalizes such edge pixels, and a validity map cannot reveal them.
 
 For PHANGS-7DT, `_err` NaN (`ERRNAN = 'weight<=0'`) marks no coverage and
-filled holes, including pixels whose flux is not 0. Without `_err`, the
-estimated error map is 0 where the flux is exactly 0, so those pixels are
-invalid too.
+filled holes, including pixels whose flux is not 0. Their maskfilled flux
+(`NANFILL = 'MASKFILL'`) is not reliable; a saturated star core, for example, is
+much too faint. Without `_err`, the estimated error map is 0 where the flux is
+exactly 0, so those pixels are invalid too.
+
+PSF convolution spreads a hole over the kernel. Until 0.18.0.dev0 an output
+pixel was NaN when the hole had any kernel weight at all (`support_tolerance =
+1e-6`). Now the limit is 1 % of the |kernel| weight. Output pixels below it keep
+the convolution of the valid pixels, which is at most 1 % low near the hole. On
+NGC 3627 m500 with a 16.7″ target, the 64 filled holes (159 px) made 529 000
+native pixels NaN before; now only the 86-px saturated star does, with 2 401
+pixels.
 
 `add_total_flux_rows` sums each band over its remaining entries. A band that
 lost pixels covers fewer pixels than the others; one alert per galaxy names
 these bands with their valid fraction.
+
+## Sky around the galaxy (0.18, opt-in)
+
+Two opt-in features use the same pixels, the sky around the galaxy. They follow
+the PHANGS-7DT producer's recommendation (answers to Q1, Q6 and Q7). The region
+is defined on the final grid, after binning:
+
+* bins beyond `r0` times the R25 ellipse, inside the trimmed image;
+* without invalid bins. An error that is not finite, ≤ 0 or ≥ 999 is invalid,
+  and this includes the user's mask;
+* without sources. One mask per galaxy is detected at 2.5σ on the S/N stack of
+  all bands and dilated by one bin.
+
+The ellipse comes from `galaxy_metadata`. Without it, the features cannot be
+used for that galaxy, and an alert is raised:
+
+```python
+galaxy_metadata = {"NGC3627": {"r25_arcsec": 273.0, "pa_deg": 173.0,   # PA east of north
+                               "axis_ratio": 0.46, "sky_r0": 3.0}}     # r0 in R25
+background_config = {"residual_region": "r25"}       # default r0: residual_r0 = 2
+error_model_config = {"background_term": ("7DT",)}   # needs residual_region='r25'
+```
+
+The producer recommends r0 = 2 in general and 3 for NGC 3627, which has light
+from the galaxy's outskirts at 1.5–2 R25.
+
+**Residual constant** (`BackgroundConfig(residual_region='r25')`). The residual
+background step subtracts the 3σ-clipped mean of these bins from every band. It
+uses the same estimator on the same grid and region for 7DT and SPHEREx. It
+replaces the default region (outside 1.25 times the cutout aperture) and runs
+even without the `background` and `cutout` processes. A galaxy without an
+ellipse keeps the default region. Cards: `SKYREG`, `SKYNBIN`, `SKYCONST`, and
+`RBG*` as before.
+
+**Sky background term** (`ErrorModelConfig(background_term=...)`). Fluctuations
+of the sky on scales larger than the PSF are fully correlated within a bin. In
+the same bins, after the constant is removed:
+
+```
+sigma_b^2 = max(0, var_4sigma(sky) - ERR_CHI^2 median(err^2))    per bin, final unit
+bin rows:   err^2 = max(ERR_CHI, 1)^2 err_stat^2 + sigma_b^2
+Total rows: s_T^2 = max(ERR_CHI, 1)^2 s_rho^2 + (N delta0)^2
+```
+
+* `err_stat` is the propagated statistical error and `s_rho` its correlated sum
+  over the N bins of the Total row.
+* `delta0` is the larger of sigma_b and the largest |clipped mean| of the
+  1-R25-wide rings beyond r0.
+* The S/N mask uses the bin error with the term.
+* The term is added only when the catalogue is made. Adding it to the pixel
+  error map before binning would make it uncorrelated, and too small.
+
+With fewer than 1000 sky bins, counted in registered pixels (`n_bins × bin²`),
+sigma_b comes from the frame values of the product header, with an alert:
+
+```
+sigma_b,hdr^2 = max(BLKB16 - 1, 0) NCORR16 ERR_CHI^2 SIG_SKY^2 / 256     ADU^2 per native pixel
+```
+
+It is scaled to one bin with `(bin scale / PXSCLIN)^2`, the zero point
+(`ZPUSED`) and the dereddening factor (`EXTAMAG`). Around the galaxy the frame
+value is usually larger than the local one (local/header = 0.25–0.92 with a
+source mask on the producer's bands). Without either value no sigma_b is added,
+with an alert, but `max(ERR_CHI, 1)` still applies.
+
+Cards: `SIGBGRID`, `SIGBSRC` (`local`/`header`), `DELTA0`, `ERRCHIF`. The
+catalogue error model stores `sigma_b`, `sigma_b_source`, `delta0` and
+`err_chi_factor` per band (also as `<GAL>_ERRMODEL` columns), and
+`error_components` gains a `background` column.
 
 ## Do not count the systematic error twice
 
@@ -315,20 +401,47 @@ When an image is loaded, the first available source wins
 1. the `NOISECOR` HDU of the flux file (`RHOSRC = 'NOISECOR'`);
 2. the `NOISECOR` HDU of the `_err` file (`'NOISECOR-ERR'`). If both files have
    one and they differ, the flux file's is used and an alert is raised;
-3. an ACF or ρ FITS file given to the loader (`'ACF-FILE'`):
+3. a sidecar file `<flux stem>_noisecor.fits` next to the flux file
+   (`'NOISECOR-SIDECAR'`; its `NOISECOR` HDU, else its first odd square image).
+   `queryAllImages` does not load it as an image. An earlier source wins, with
+   an alert if the two differ;
+4. an ACF or ρ FITS file given to the loader (`'ACF-FILE'`):
    `ImageQuery.queryAllImages(pattern, noise_correlation_files={"NGC3627-7DT-m500": "…_acf.fits"})`.
    Keys may be the image path, file name or stem, `(galaxy, observatory, band)`
    or `"galaxy/observatory/band"`. Keys that match no image raise an alert. A
    file given for a band that already has a NOISECOR is not used (alert); use
-   `set_noise_correlation()` after loading to override;
-4. a fit to the `NCORR2/4/8/16` cards of the `_err` header (`'NCORR-FIT'`,
+   `set_noise_correlation()` after loading to override. When the flux header has
+   `BACKSIG`, an unnormalised ACF is used only if its zero lag C(0,0) equals
+   `BACKSIG²` within 1 %; otherwise an alert is raised and the next source is
+   tried. The PHANGS-7DT pipeline `_acf.fits` of NGC 0253 fail this check;
+5. a fit to the `NCORR2/4/8/16` cards of the `_err` header (`'NCORR-FIT'`,
    `fit_block_factors`). The model is a delta core plus non-negative Gaussians
    of 0.35–15.8 px on 41 × 41 pixels. On NGC 3627 it reproduces the product
    NOISECOR block factors within 3.3 % for n ≤ 16, within 6.3 % for n = 24–40,
    and sum(ρ) within −12…+6 %. Fits that miss the cards by more than 10 % are
    not used (alert);
-5. measurement on sky in the background step (`'SKY-L<n>'`, below);
-6. white noise, with an alert (`'WHITE'`).
+6. measurement on sky in the background step (`'SKY-L<n>'`, below);
+7. white noise, with an alert (`'WHITE'`).
+
+A ρ from a NOISECOR (steps 1–3) is checked against the `_err` header, and the
+result goes to `RHOPAIR`:
+
+| `RHOPAIR` | meaning |
+|---|---|
+| `OK` | block factors of ρ equal the `_err` `NCORRn` within 1e-3 |
+| `NCORR-OFF` | they differ by more (alert) |
+| `CODE-OFF` | `NCCODE` or `NCSRC` of the `_err` header differs (alert) |
+| `UNCHECKED` | the `_err` header has no `NCORRn` |
+
+The ρ is used in every case. An `_err` `FLUXMAP` that names another flux file
+raises an alert, and the `_err` file is still used. On the 20 NGC 3627 bands all
+pairs are `OK` (largest difference 3.3e-5, the rounding of the cards).
+
+The product version goes to `S7PRDVER`, with its origin in `S7PRDSRC`. The
+first one found is used: `PRODVER` of the flux header, of the `_err` header,
+of the NOISECOR HDU, and finally the NOISECOR `NCCODE`. `'ed89c971c91b'` is
+PHANGS-7DT v1.2. These cards are kept with the product noise cards in the
+catalogue error model (`product_noise`).
 
 Spec7DT checkpoints (`S7STEP` card) and outputs that already record `RHOSRC`
 are not re-supplied.
@@ -413,6 +526,7 @@ model keeps the same values (`rho_source`, `rho_reason`):
 |---|---|
 | `NOISECOR` | `NOISECOR` HDU of the flux file (provider label in `RHOPROV`, e.g. `NCSRC`) |
 | `NOISECOR-ERR` | `NOISECOR` HDU of the `_err` file (0.18) |
+| `NOISECOR-SIDECAR` | `<flux stem>_noisecor.fits` next to the flux file (0.18) |
 | `ACF-FILE` | external ρ file given to the loader (0.18) |
 | `NCORR-FIT` | ρ fitted to NCORRn header cards (0.18) |
 | `SKY-L<n>` | measured on sky, largest lag `n` |

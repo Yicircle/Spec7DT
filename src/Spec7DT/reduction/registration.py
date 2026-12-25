@@ -393,20 +393,48 @@ class Register:
                 valid &= np.isfinite(error) & (error > 0)
         return valid
 
-    @staticmethod
+    @classmethod
+    def _manifest_order(cls, staged_targets: list[_StagedTarget]) -> list[_StagedTarget]:
+        """Finest pixel scale first, otherwise in loading order (0.18).
+
+        SWarp 2.41.5 fixes its automatic OVERSAMPLING from the first image of the
+        manifest. With a coarse image (a SPHEREx cube) first, finer images (7DT)
+        are decimated, one sample per output pixel, instead of averaged.
+        """
+        try:
+            scales = [cls._pixel_scale_arcsec(staged.target.header) for staged in staged_targets]
+        except Exception as exc:
+            first = staged_targets[0].target
+            raise ValueError(
+                f"pixel scales of {first.galaxy} could not be read to order the SWarp "
+                f"manifest ({exc})"
+            ) from exc
+        order = sorted(range(len(staged_targets)), key=lambda index: scales[index])
+        if order != list(range(len(staged_targets))):
+            first = staged_targets[order[0]].target
+            emit_detail(
+                f"SWarp manifest of {first.galaxy} starts with the finest image "
+                f"{first.observatory}/{first.band} ({scales[order[0]]:.4g}\"/px), because "
+                "SWarp takes its automatic oversampling from the first image"
+            )
+        return [staged_targets[index] for index in order]
+
+    @classmethod
     def _write_manifest(
+        cls,
         staged_targets: list[_StagedTarget],
         manifest_path: Path,
         run_dir: Path,
     ) -> None:
+        ordered = cls._manifest_order(staged_targets)
         manifest_lines = []
-        for staged in staged_targets:
+        for staged in ordered:
             manifest_lines.append(staged.image_path.relative_to(run_dir).as_posix())
             if staged.error_path is not None:
                 manifest_lines.append(staged.error_path.relative_to(run_dir).as_posix())
-        # Validity maps go last: SWarp takes its automatic oversampling from the
-        # first image, and the science/error prefix stays as in 0.17.
-        for staged in staged_targets:
+        # Validity maps go after all images; the first image (the finest) sets
+        # the automatic oversampling.
+        for staged in ordered:
             if staged.validity_path is not None:
                 manifest_lines.append(staged.validity_path.relative_to(run_dir).as_posix())
         manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
@@ -463,6 +491,14 @@ class Register:
                         "Registered science and error images have different shapes for "
                         f"{staged.target.galaxy}/{staged.target.observatory}/{staged.target.band}"
                     )
+
+            if "PXSCLIN" not in updated_header:
+                # Native pixel scale, for per-native-pixel quantities after
+                # registration (e.g. the sky-background term, 0.18).
+                updated_header["PXSCLIN"] = (
+                    round(cls._pixel_scale_arcsec(staged.target.header), 6),
+                    "[arcsec] Pixel scale before registration",
+                )
 
             registered_data, registered_error, updated_header = cls._restore_invalid_pixels(
                 staged,
@@ -1024,24 +1060,50 @@ class Register:
                 f"{run_dir}: {exc}"
             )
 
+    SWARP_THREADS_ENV = "SPEC7DT_SWARP_THREADS"
+
     @staticmethod
-    def _swarp_threads(nthreads=None):
-        """``nthreads`` if given, else ``OMP_NUM_THREADS``; ``None`` keeps the config value."""
-        value = nthreads if nthreads is not None else os.environ.get("OMP_NUM_THREADS")
-        if value is None:
-            return None
+    def _thread_count(value):
+        """Positive integer from ``value`` (first entry of an OpenMP list), else ``None``."""
         text = str(value).strip().split(",")[0].strip()
         try:
             count = int(text)
         except ValueError:
-            if nthreads is not None:
-                raise ValueError(f"nthreads must be a positive integer, got {nthreads!r}") from None
-            emit_detail(f"OMP_NUM_THREADS={value!r} is not an integer; SWarp uses default.swarp NTHREADS")
             return None
-        if count < 1:
-            if nthreads is not None:
+        return count if count >= 1 else None
+
+    @classmethod
+    def _swarp_threads(cls, nthreads=None):
+        """SWarp ``NTHREADS``; ``None`` keeps the ``default.swarp`` value.
+
+        Order: ``nthreads``, then ``SPEC7DT_SWARP_THREADS``, then ``OMP_NUM_THREADS``.
+        ``SPEC7DT_SWARP_THREADS`` lets SWarp use several threads while BLAS is pinned
+        with ``OMP_NUM_THREADS=1`` (0.18).
+        """
+        if nthreads is not None:
+            count = cls._thread_count(nthreads)
+            if count is None or isinstance(nthreads, bool):
                 raise ValueError(f"nthreads must be a positive integer, got {nthreads!r}")
+            return count
+        value = os.environ.get(cls.SWARP_THREADS_ENV)
+        if value is not None and value.strip():
+            count = cls._thread_count(value)
+            if count is not None:
+                return count
+            emit_alert(
+                f"{cls.SWARP_THREADS_ENV}={value!r} is not a positive integer and is ignored; "
+                "SWarp NTHREADS follows OMP_NUM_THREADS or default.swarp instead",
+                dedupe_key=("swarp-threads-env", value),
+            )
+        value = os.environ.get("OMP_NUM_THREADS")
+        if value is None:
             return None
+        count = cls._thread_count(value)
+        if count is None:
+            emit_detail(
+                f"OMP_NUM_THREADS={value!r} is not a positive integer; "
+                "SWarp uses default.swarp NTHREADS"
+            )
         return count
 
     @classmethod

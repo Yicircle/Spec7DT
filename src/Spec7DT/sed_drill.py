@@ -22,6 +22,7 @@ from astropy.wcs import WCS
 
 from .utils.file_generator import (
     ERROR_MODEL_EXTNAME_SUFFIX,
+    LAMEFF_EXTNAME_SUFFIX,
     catalog_error_model,
     galaxy_filter_columns,
     read_catalog_error_model,
@@ -762,6 +763,9 @@ class SedDrillSession:
                 if str(hdu.name).upper() in {"DRILLMETA", "DRILLFILTERS"}:
                     continue
                 if str(hdu.name).upper().endswith(ERROR_MODEL_EXTNAME_SUFFIX):
+                    continue
+                if LAMEFF_EXTNAME_SUFFIX in str(hdu.name).upper():
+                    # Effective-wavelength tables (0.18) are not flux tables.
                     continue
                 if str(hdu.header.get("GALAXY", "")) != selected_galaxy:
                     continue

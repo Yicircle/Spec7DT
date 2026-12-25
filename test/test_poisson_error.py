@@ -87,8 +87,8 @@ class FrameRuleTests(unittest.TestCase):
     def test_frame_counts_and_ambiguous_rule_warns(self):
         expected = {3300.0: (100.0, 33.0), 1800.0: (100.0, 18.0), 1860.0: (60.0, 31.0)}
         for exptime, (t_frame, n_frames) in expected.items():
-            with warnings.catch_warnings():
-                warnings.simplefilter("error")
+            # 0.18: the EXPTIME rule always warns when it sets the gain.
+            with self.assertWarnsRegex(RuntimeWarning, "EXPTIME rule"):
                 gain, n, t, _ = effective_gain(_header(exptime=exptime), "7DT")
             self.assertEqual((t, n), (t_frame, n_frames))
             self.assertAlmostEqual(gain, 2.0 / math.pi * n_frames * 0.78)

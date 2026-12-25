@@ -40,6 +40,20 @@ class BackgroundConfig:
     then ``psf_homogenized_spherex_mode`` when the global mode is ``'auto'`` and
     the image is a PSF-homogenised SPHEREx coadd (``None`` disables this rule),
     then the global ``mode``.
+
+    ``residual_region`` chooses where the residual background step (after
+    binning) measures its constant:
+
+    - ``'cutout'`` (default): outside 1.25 times the cutout aperture; a plane
+      may replace the constant in ``'auto'`` mode.
+    - ``'r25'`` (0.18, opt-in): the "sky around the galaxy" beyond
+      ``residual_r0`` times the R25 ellipse given in ``galaxy_metadata``
+      (``r25_arcsec``, ``pa_deg``, ``axis_ratio``, optional ``sky_r0``), with a
+      source mask. The 3-sigma clipped mean is used for every observatory, the
+      same estimator on the same grid and region. A galaxy without an ellipse
+      raises an alert and uses ``'cutout'``. This step runs without the
+      ``background`` and ``cutout`` processes, and :mod:`Spec7DT.reduction.sky_region`
+      describes the region.
     """
 
     error_mode: Literal["local_rms", "global_rms"] = "local_rms"
@@ -52,6 +66,9 @@ class BackgroundConfig:
     # Zodi-subtracted, PSF-homogenised SPHEREx cubes need only a constant
     # offset removed; ``None`` restores the 0.16 behaviour (global mode).
     psf_homogenized_spherex_mode: Literal["constant", "auto"] | None = "constant"
+    residual_region: Literal["cutout", "r25"] = "cutout"
+    # Default r0 (in R25) of the 'r25' sky region; galaxy_metadata 'sky_r0' wins.
+    residual_r0: float = 2.0
 
     @classmethod
     def from_value(cls, value=None):
@@ -74,6 +91,10 @@ class BackgroundConfig:
             raise ValueError("psf_homogenized_spherex_mode must be 'constant', 'auto', or None")
         if not isinstance(self.post_residual, bool):
             raise TypeError("post_residual must be bool")
+        if self.residual_region not in {"cutout", "r25"}:
+            raise ValueError("residual_region must be 'cutout' or 'r25'")
+        if not (np.isfinite(float(self.residual_r0)) and float(self.residual_r0) > 0):
+            raise ValueError("residual_r0 must be a positive number (in units of R25)")
         overrides = self.mode_by_observatory
         if overrides is None:
             overrides = {}
@@ -1510,11 +1531,152 @@ def _ellipse_mask(shape, geometry, scale=1.0):
     return mask
 
 
-def residualBackgroundSubtraction(image_set, background_config=None):
-    """Remove a constant or plane residual outside the common target aperture."""
+def _sky_region_residual(image_set, galaxy, observatories, config, error_config, metadata_resolver):
+    """Residual constant (and sigma_b, delta0) from the sky beyond r0 R25 (0.18, form 2 items 1-2).
+
+    Returns the per-band diagnostics, or ``None`` when the galaxy has no R25
+    ellipse (alert; the caller falls back to the cutout region).
+    """
+    from . import sky_region
+
+    targets = []
+    for observatory, bands in observatories.items():
+        for band in bands:
+            mode = config.mode_for(
+                observatory,
+                psf_homogenized_spherex=is_psf_homogenized_spherex(image_set, galaxy, observatory, band),
+            )
+            if mode != "legacy":
+                targets.append((observatory, band, mode))
+    if not targets:
+        return {}
+    first_observatory, first_band, _ = targets[0]
+    reference_header = image_set.header[galaxy][first_observatory][first_band]
+    shape = tuple(np.shape(image_set.data[galaxy][first_observatory][first_band]))
+    ellipse = sky_region.galaxy_sky_ellipse(
+        galaxy, metadata_resolver, config.residual_r0, header=reference_header, shape=shape
+    ) if metadata_resolver is not None else None
+    if ellipse is None:
+        sky_region.report_missing_ellipse(
+            galaxy, "BackgroundConfig(residual_region='r25'); the residual background uses the "
+            "cutout region instead, and ErrorModelConfig.background_term"
+        )
+        return None
+    r_ell = sky_region.elliptical_radius(reference_header, shape, ellipse)
+    outside = r_ell > ellipse.r0
+    arrays = [
+        (np.asarray(image_set.data[galaxy][o][b]), np.asarray(image_set.error[galaxy][o][b]))
+        for o, b, _ in targets
+    ]
+    sources = sky_region.common_source_mask(arrays, outside)
+    sky_region_mask = outside if sources is None else outside & ~sources
+    region_text = ellipse.describe()
+    diagnostics = {}
+    for (observatory, band, mode), (flux, error) in zip(targets, arrays):
+        target = _target_name(galaxy, observatory, band)
+        header = image_set.header[galaxy][observatory][band]
+        valid = sky_region.valid_bins(flux, error)
+        sky = sky_region_mask & valid
+        n_sky = int(np.count_nonzero(sky))
+        if n_sky < _MIN_VALIDATION_CELLS:
+            emit_alert(
+                f"only {n_sky} sky bins beyond {ellipse.r0:g} R25 (after the source mask and "
+                "invalid bins); no residual constant is subtracted and no sky background "
+                "term is measured",
+                context=target,
+                dedupe_key=("sky-region-few-bins", target),
+            )
+            continue
+        constant = sky_region.clipped_mean(flux[sky])
+        corrected = np.asarray(flux, dtype=np.float32) - np.float32(constant)
+        image_set.update_data(corrected, galaxy, observatory, band)
+        residual = np.asarray(corrected, dtype=np.float64)
+        band_diagnostics = {
+            "algorithm": "constant",
+            "mode": mode,
+            "region": region_text,
+            "value": float(constant),
+            "sky_bins": n_sky,
+            "sky_fraction": float(n_sky / max(1, np.count_nonzero(valid))),
+            "residual_median": float(np.median(residual[sky])),
+            "residual_rms": float(np.std(residual[sky])),
+        }
+        updated = header.copy()
+        updated["SKYREG"] = (region_text[:68], sky_region.SKY_CARDS["SKYREG"])
+        updated["SKYNBIN"] = (n_sky, sky_region.SKY_CARDS["SKYNBIN"])
+        updated["SKYCONST"] = (float(constant), sky_region.SKY_CARDS["SKYCONST"])
+        if error_config.background_term_enabled(observatory):
+            chi = sky_region.err_chi(header)
+            bin_size = int(header.get("BINSIZE", 1) or 1)
+            sigma_b, source, note = None, None, None
+            if n_sky * bin_size**2 >= sky_region.MIN_LOCAL_SKY_PIXELS:
+                sigma_b = sky_region.local_sigma_b(residual[sky], np.asarray(error)[sky], chi)
+                source = "local"
+            else:
+                sigma_b, note = sky_region.header_sigma_b(header)
+                source = None if sigma_b is None else "header"
+                if sigma_b is not None:
+                    emit_alert(
+                        f"{n_sky} sky bins ({n_sky * bin_size**2} registered pixels) are fewer than "
+                        f"{sky_region.MIN_LOCAL_SKY_PIXELS}; sigma_b comes from the frame values of "
+                        "the product header (BLKB16, NCORR16, ERR_CHI, SIG_SKY), which are usually "
+                        "larger than around the galaxy (SIGBSRC='header')",
+                        context=target,
+                        dedupe_key=("sky-region-header-sigma", target),
+                    )
+            rings = sky_region.ring_deviation(residual, r_ell, sky, ellipse.r0)
+            candidates = [value for value in (sigma_b, rings) if value is not None]
+            delta0 = max(candidates) if candidates else None
+            if sigma_b is None:
+                emit_alert(
+                    f"no sky background term: {n_sky} sky bins are too few for a local sigma_b "
+                    f"and the header fallback is not available ({note}). Bin errors get only "
+                    "max(ERR_CHI, 1)",
+                    context=target,
+                    dedupe_key=("sky-region-no-sigma", target),
+                )
+            factor = max(chi or 1.0, 1.0)
+            updated["ERRCHIF"] = (float(factor), sky_region.SKY_CARDS["ERRCHIF"])
+            if sigma_b is not None:
+                updated["SIGBGRID"] = (float(sigma_b), sky_region.SKY_CARDS["SIGBGRID"])
+                updated["SIGBSRC"] = (source, sky_region.SKY_CARDS["SIGBSRC"])
+            if delta0 is not None:
+                updated["DELTA0"] = (float(delta0), sky_region.SKY_CARDS["DELTA0"])
+            band_diagnostics.update(
+                sigma_b=sigma_b, sigma_b_source=source, delta0=delta0,
+                ring_deviation=rings, err_chi_factor=factor,
+            )
+        image_set.update_header(updated, galaxy, observatory, band)
+        _update_background_header(
+            image_set, updated, galaxy, observatory, band, band_diagnostics, residual=True
+        )
+        diagnostics[target] = band_diagnostics
+        emit_detail(
+            f"Residual background {target}: constant {constant:.6g} from {n_sky} sky bins "
+            f"({region_text})"
+            + (
+                f"; sigma_b={band_diagnostics['sigma_b']:.3g} ({band_diagnostics['sigma_b_source']}), "
+                f"delta0={band_diagnostics['delta0']:.3g}"
+                if band_diagnostics.get("sigma_b") is not None
+                else ""
+            )
+        )
+    return diagnostics
+
+
+def residualBackgroundSubtraction(
+    image_set, background_config=None, error_model_config=None, metadata_resolver=None
+):
+    """Remove a constant or plane residual outside the common target aperture.
+
+    With ``BackgroundConfig(residual_region='r25')`` the constant comes from the
+    sky beyond r0 R25 instead (:func:`_sky_region_residual`), which also measures
+    the sky background term of ``ErrorModelConfig.background_term``.
+    """
     config = BackgroundConfig.from_value(background_config)
     if config.legacy_only or not config.post_residual:
         return AnalysisProduct(kind="residual_background", data={})
+    error_config = ErrorModelConfig.from_value(error_model_config)
 
     all_diagnostics = {}
     for galaxy, observatories in image_set.data.items():
@@ -1530,6 +1692,13 @@ def residualBackgroundSubtraction(image_set, background_config=None):
                 RuntimeWarning,
             )
             continue
+        if config.residual_region == "r25":
+            sky_diagnostics = _sky_region_residual(
+                image_set, galaxy, observatories, config, error_config, metadata_resolver
+            )
+            if sky_diagnostics is not None:
+                all_diagnostics.update(sky_diagnostics)
+                continue
         geometries = useful_functions.extract_values_recursive(
             image_set.cutout_shape,
             galaxy,

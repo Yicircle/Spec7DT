@@ -421,6 +421,7 @@ class CheckpointManager:
     @classmethod
     def _restore_image_set(cls, manifests, roots):
         from ..division.binning import noise_correlation_keys
+        from .effective_wavelength import read_checkpoint_maps
         from .file_handler import GalaxyImageSet
 
         image_set = GalaxyImageSet(auto_ensure_filters=False)
@@ -444,6 +445,9 @@ class CheckpointManager:
                     image_set.set_noise_correlation(galaxy, observatory, band, correlation)
                 elif noise_correlation_keys(header):
                     missing_correlation.append(f"{observatory}/{band}")
+                wavelength_maps = read_checkpoint_maps(science_path)
+                if wavelength_maps is not None:
+                    image_set.set_wavelength_maps(galaxy, observatory, band, wavelength_maps)
 
                 error = None
                 error_value = record.get("error")
@@ -654,6 +658,13 @@ class CheckpointManager:
                         science_hdus.append(_noise_correlation_hdu(
                             self.image_set.get_noise_correlation(galaxy, observatory, band)
                         ))
+                    get_maps = getattr(self.image_set, "get_wavelength_maps", None)
+                    wavelength_maps = (
+                        get_maps(galaxy, observatory, band) if callable(get_maps) else None
+                    )
+                    if wavelength_maps is not None:
+                        # Binned effective-wavelength maps (0.18, 14a).
+                        science_hdus.append(wavelength_maps.to_hdu())
                     fits.HDUList(science_hdus).writeto(science_path, overwrite=False)
                     error = self.image_set.error.get(galaxy, {}).get(observatory, {}).get(band)
                     written_error = None

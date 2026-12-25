@@ -26,6 +26,12 @@ class ErrorModelConfig:
         Default 20 since 0.18, like the PHANGS-7DT NOISECOR (3 in 0.17, which
         under-estimated 16x16 block factors by 34-63 %).
     correlated_totals: use the propagated pixel correlation for integrated (total) errors.
+    background_term: observatories whose catalogue errors get the additive sky
+        background term (0.18, opt-in; ``True`` for all). Bin rows get
+        ``err^2 = max(ERR_CHI, 1)^2 err_stat^2 + sigma_b^2`` and Total rows the
+        zero-level term ``(N delta0)^2``; sigma_b and delta0 are measured in the
+        "sky around the galaxy" (:mod:`Spec7DT.reduction.sky_region`), so it needs
+        ``BackgroundConfig(residual_region='r25')``.
     systematic_errors: add systematic/calibration terms to catalogue ``_err`` columns.
     """
 
@@ -38,9 +44,10 @@ class ErrorModelConfig:
     systematic_errors: bool = True
     measure_correlation: tuple[str, ...] | bool = ("7DT",)
     correlation_max_lag: int = 20
+    background_term: tuple[str, ...] | bool = False
 
     def __post_init__(self):
-        for name in ("poisson", "measure_correlation"):
+        for name in ("poisson", "measure_correlation", "background_term"):
             value = getattr(self, name)
             if isinstance(value, str):
                 value = (value,)
@@ -84,3 +91,10 @@ class ErrorModelConfig:
 
     def measure_correlation_enabled(self, observatory) -> bool:
         return self._enabled(self.measure_correlation, observatory)
+
+    def background_term_enabled(self, observatory) -> bool:
+        return self._enabled(self.background_term, observatory)
+
+    @property
+    def any_background_term(self) -> bool:
+        return bool(self.background_term)

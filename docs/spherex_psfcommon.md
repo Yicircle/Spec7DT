@@ -121,10 +121,11 @@ have different resolutions and cannot form pixel SEDs.
 | `NCORRRF` | Factor applied to the SWarp-resampled error map at registration (`sqrt(NCORRF<N>)/N` for an N×N block average; 1 on the same grid) |
 | `SPXNCMTH` | `NOISE_CORR` `NCORRMTH`, or `UNKNOWN` |
 | `SPXEXTB` | `EXTBIAS` fraction for the plane's detector; recorded only, **not applied** |
-| `SPXWINGR`, `SPXWINGF`, `SPXWINGE`, `SPXWINGX` | PLQVER 6.2 wing budget for the plane's detector: radius `WINGR` [px], wing light within it `WINGF` (= `EXTBIAS`), its uncertainty `WINGE`, and the upper end of the light beyond it `WINGX` (fractions); recorded only, **not applied** |
+| `SPXWINGR`, `SPXWINGF`, `SPXWINGE`, `SPXWINGX` | PLQVER 6.2 wing budget for the plane's detector: radius `WINGR` [px], wing light within it `WINGF` (= `EXTBIAS`), its uncertainty `WINGE`, and the upper end of the light beyond it `WINGX` (fractions); the fluxes are not corrected. `WINGR` and `WINGF` shape the PSF model only with `psf_wing_model=True` |
+| `SPXWINGM` | Whether the PSF model has the wing (`psf_wing_model`, 0.18 opt-in) |
 | `SPXEXTBA` | Product `EXTBAPP` (EXTBIAS applied by the producer); `F` when missing |
 | `SPXPRJF` | Fraction of valid pixels with the `PSF_MASK` `PARTIAL_REJECTION` bit |
-| `SPXLAMEF`, `SPXLAMSP` | Median and P1–P99 spread of the per-pixel effective wavelength [µm] |
+| `SPXLAMEF`, `SPXLAMSP` | Median and P1–P99 spread of the per-pixel effective wavelength [µm]; per-bin values are in the catalogue (see below) |
 
 The product provenance (`image_set.product_metadata[galaxy]["SPHEREx"][band].provenance`)
 also records `plane_quality_version` (integer tuple, e.g. `(6, 1)`),
@@ -134,7 +135,8 @@ when absent), `sys_correlation` (parsed `SYSCORR`), `noise_corr_method`,
 `extbias_applied`, `wing` (`radius_px`, `fraction`, `error`, `beyond`),
 `partial_rejection_fraction`, `mask_partial_rejection`, `errscale`,
 `errscale_source`, `errscale_applied`, `negative_holes` (`{"cores",
-"fraction"}` or `None`) and `epsf_stamp`.
+"fraction"}` or `None`), `epsf_stamp` and, since 0.18, `wavelength_maps`
+(cube path, plane and the HDU of each wavelength map).
 
 **EXTBIAS and PSF wings.** `EXTBIAS` (and the PLQVER 6.2 `WINGF<d>`) is the
 light of bright stars at 3.3–12 px outside the producer's ePSF normalisation,
@@ -143,7 +145,87 @@ only if the gain is tied to ePSF-forced fluxes, which is not confirmed (producer
 Q14). The producer does not apply it (`EXTBAPP = F`), and there is no separate
 systematic for extended emission. Spec7DT records the per-detector values and
 neither corrects them nor turns them into an error term. No radial wing profile
-is shipped, so the PSF model stays the Gaussian core.
+is shipped, so by default the PSF model stays the Gaussian core.
+
+## Wing model (0.18, opt-in)
+
+The cube PSF model is the Gaussian core. On bright stars there is more light
+within 12 px, per detector (`WINGF1..6` = 1.9/1.4/1.5/4.1/4.7/7.5 %). Other
+images matched to the core do not get this wing. So the colour of a compact
+source between SPHEREx and those images, or between D1 and D6, is biased by up
+to these amounts in small apertures and bins. Smooth extended emission is not
+affected.
+
+```python
+image_set = ImageQuery.querySpherexCube(path, psf_wing_model=True)
+```
+
+- Each plane's PSF model is the core plus an r⁻³ wing from the ePSF stamp edge
+  (`EPSFSTMP`; 3.3 px for `33x33@5x`) to `WINGR` (12 px). The wing holds
+  `WINGF<d>` of the core light. Like the core it is integrated over a pixel,
+  and the model is normalized to one.
+- The safe matcher takes the widest model as the common target. This is the
+  largest r80, i.e. the D6 wing when D6 planes are loaded. Planes of the other
+  detectors and the other images get the difference as a kernel. The cube planes
+  are then convolved, so their noise correlation and NCORR cards change.
+- Light beyond 12 px (`WINGX`) is not modelled; it stays recorded only.
+- The cube needs the PLQVER 6.2 `WINGR` and `WINGF1..6` cards; without them the
+  import stops with an error. On a native mosaic the option gives an alert and is
+  ignored.
+- The PSF_GRID check still compares the core, because the tiles are built from
+  the core.
+- The kernels are large. A 7DT image (0.505″/px) needs a 345 px kernel to reach
+  the 12 px wing, and a D1 plane needs 33 px. A binned kernel solve whose kernel
+  still has too much edge mass is retried once, sized from the target's support.
+  The retry may exceed `max_kernel_size` up to `2 max_kernel_size + 1` binned
+  pixels, and removes the solver's flat floor (the median of the kernel edge)
+  first. Solves that pass without the retry are unchanged.
+- On NGC3627 (σ = 1.11 px):
+  - D1 → D6 gives a 33×33 kernel with L1 1.1 % and EE 0.26 %, in 26 s.
+  - The 1.7″ 7DT model → D6 gives a 345×345 kernel (3× binned solve) with
+    L1 0.79 % and EE 0.32 %, in 38 s.
+- With the option the cube planes are convolved too. A convolved pixel is invalid
+  when more than 1 % of its kernel weight falls on invalid pixels, so the
+  invalid region around cube holes grows with the wider kernel.
+  - NGC3627 e2e run (trim 100×100, bin 3):
+    - NaN bins of m2399: 185 → 251; m955: 31 → 67.
+    - Totals over the valid bins: m2399 0.37×, m4951 0.74×, m4331 0.79×. The
+      other SPHEREx bands change by a median of −0.7 %; 7DT bands +0.25…0.63 %.
+    - Kernel preparation took 49 min instead of 1 s, with child processes
+      peaking at 40 GiB.
+- The default stays off until the model is checked on stars.
+
+## Effective wavelength of each bin (0.18)
+
+The cube has per-pixel `WAVELENGTH_EFF`, `BANDWIDTH_EFF` and `WAVELENGTH_STD`
+maps (before the PSF homogenization; the producer makes no post-PSF maps).
+Within one plane they spread by 0.6–0.8 of the bandwidth (P1–P99). This does
+not matter for the continuum, but lines at R ≈ 40 (3.3 µm PAH, Paα, Brα, CO
+2.3 µm) are shifted differently in each pixel.
+
+- At the binning step the plane's maps are read from the cube file and put on
+  the pre-binning grid through the WCS. On the cube grid (also after a trim)
+  the cube values are used exactly; when a coarser image sets the output grid
+  they are interpolated bilinearly (`LAMGRID = 'interpolated'`).
+- Each bin gets the `max(flux, 0)`-weighted mean of `lam_eff` and `bw_eff`, and
+  `lam_std`, the standard deviation of the weighted mixture:
+  `lam_std² = Σ w (std² + lam²) / Σ w − lam_eff²`. A bin whose weights sum to
+  0 or less gets unweighted means and flag 1.
+- The CIGALE table does not change. The values are in
+  `df.attrs["spec7dt_effective_wavelength"]` (an `EffectiveWavelengthTable`;
+  `.frame(galaxy)` gives a DataFrame keyed by `id`) and, in FITS catalogues,
+  in one `<GAL>_LAMEFF` table per galaxy. Columns per band: `<flux
+  column>_lam_eff`, `_bw_eff`, `_lam_std` [µm], `_lam_wgt` (Σ max(flux, 0) in
+  the bin, catalogue flux units) and `_lam_flag` (0 weighted, 1 unweighted,
+  2 bin-centre value, −1 none).
+- A `<GAL>_Total` row gets the mean over the bins valid in that band, weighted
+  by `_lam_wgt`.
+- `read_catalog_effective_wavelength(path)` reads the tables back;
+  `concat_catalogs` merges them. Checkpoints keep the binned maps in a `LAMEFF`
+  HDU of the band FITS.
+- Only PSF-homogenized cubes get these maps; native mosaics are imported
+  unchanged. If the cube file cannot be read at the binning step, an alert
+  says so and the band gets no values.
 
 ## Errors in the SED catalog
 

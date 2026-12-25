@@ -19,17 +19,31 @@ tile radius, not the true PSF.  On bright stars the cube holds about
 Data matched to the SPHEREx resolution therefore do not acquire these wings,
 so compact-source colours between SPHEREx and other bands in small apertures
 or bins can be biased by up to these amounts; smooth extended emission is not
-affected.  No wing term is modelled (``wing_light_modeled=False`` in the
-provenance) until the product ships a per-detector wing model.
+affected.  By default no wing term is modelled (``wing_light_modeled=False`` in
+the provenance).
+
+Wing model (0.18, opt-in)
+-------------------------
+With ``psf_wing_model=True`` at import, a plane's model is the core plus an
+r^-3 wing between the ePSF stamp edge (``EPSFSTMP``; 3.3 px for ``33x33@5x``)
+and ``WINGR`` (12 px) that holds ``WINGF<d>`` of the core light, convolved with
+the one-pixel box and normalized to one. The safe matcher picks the widest
+model (largest r80, the D6 wing when D6 planes are loaded) as the common
+target, so cube planes of the other detectors and the other images get the
+difference as a kernel. Light beyond ``WINGR`` (``WINGX``) is not modelled.
+The PSF_GRID validation still checks the core only, since the tiles are
+model-achieved from the core.
 """
 
 from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+import re
 
 import numpy as np
 from astropy.io import fits
+from scipy.ndimage import uniform_filter
 
 from ..psf.models import PixelSampling, ResolvedPSF
 from ..psf.providers import (
@@ -49,6 +63,15 @@ from ..psf.render import (
 
 OVERSAMPLE = 5
 PSF_MODEL_SCOPE = "gaussian-core"
+WING_MODEL_SCOPE = "gaussian-core+r3-wing"
+# Inner wing radius when EPSFSTMP is missing: the 33x33@5x stamp half-width [native px].
+DEFAULT_WING_INNER_PIXEL = 3.3
+WING_SLOPE = 3.0
+# Stamp half-width beyond WINGR [native px].
+WING_STAMP_MARGIN = 8
+# Sub-samples per oversampled pixel side for the wing profile.
+_WING_SUBSAMPLE = 3
+_EPSF_STAMP = re.compile(r"^\s*(\d+)\s*x\s*(\d+)\s*@\s*(\d+)\s*x\s*$", re.IGNORECASE)
 
 
 def spherex_prf(sigma_px, oversample=OVERSAMPLE):
@@ -56,6 +79,56 @@ def spherex_prf(sigma_px, oversample=OVERSAMPLE):
     from ..utils.spherex_cube import spherex_prf as render
 
     return render(sigma_px, oversample)
+
+
+def wing_inner_radius(epsf_stamp):
+    """Half-width of the producer's ePSF stamp in native pixels ('33x33@5x' -> 3.3)."""
+    match = _EPSF_STAMP.match(str(epsf_stamp or ""))
+    if match is None:
+        return DEFAULT_WING_INNER_PIXEL
+    size = min(int(match.group(1)), int(match.group(2)))
+    oversample = int(match.group(3))
+    if size <= 0 or oversample <= 0:
+        return DEFAULT_WING_INNER_PIXEL
+    return size / (2.0 * oversample)
+
+
+def spherex_wing_prf(sigma_px, wing_fraction, inner_px, outer_px, oversample=OVERSAMPLE):
+    """Core PRF plus an r^-3 wing between ``inner_px`` and ``outer_px`` (0.18).
+
+    The wing holds ``wing_fraction`` of the core light and, like the core, is
+    convolved with a one-native-pixel box. The stamp reaches ``WING_STAMP_MARGIN``
+    pixels beyond ``outer_px`` (room for matching kernels, which cannot be larger
+    than the stamp), is centred on a native pixel centre and sums to one.
+    """
+    wing_fraction = float(wing_fraction)
+    inner_px = float(inner_px)
+    outer_px = float(outer_px)
+    if not (np.isfinite(wing_fraction) and wing_fraction >= 0):
+        raise ValueError(f"wing fraction must be finite and >= 0; got {wing_fraction}")
+    if not (np.isfinite(inner_px) and np.isfinite(outer_px) and 0 < inner_px < outer_px):
+        raise ValueError(f"wing radii must satisfy 0 < inner < outer; got {inner_px}, {outer_px}")
+    core = spherex_prf(sigma_px, oversample)
+    core_half = (core.shape[0] // oversample - 1) // 2
+    half = max(core_half, int(np.ceil(outer_px)) + WING_STAMP_MARGIN)
+    size = (2 * half + 1) * oversample
+    pad = (size - core.shape[0]) // 2
+    core = np.pad(core, pad)
+    if wing_fraction == 0:
+        return core / core.sum()
+    sub = _WING_SUBSAMPLE
+    fine = (np.arange(size * sub) - (size * sub - 1) / 2.0) / (oversample * sub)
+    yy, xx = np.meshgrid(fine, fine, indexing="ij")
+    radius = np.hypot(xx, yy)
+    inside = (radius >= inner_px) & (radius <= outer_px)
+    wing = np.zeros(radius.shape)
+    wing[inside] = radius[inside] ** -WING_SLOPE
+    wing = wing.reshape(size, sub, size, sub).mean(axis=(1, 3))
+    # One native pixel box (oversample x oversample sub-pixels).
+    wing = uniform_filter(wing, size=oversample, mode="constant", cval=0.0)
+    wing *= wing_fraction / wing.sum()
+    model = core + wing
+    return model / model.sum()
 
 
 def _is_homogenized(product):
@@ -189,15 +262,46 @@ class SpherexPSFCommonProvider:
             )
 
     @staticmethod
-    def _scope_provenance(product_provenance, validation_radius):
+    def _scope_provenance(product_provenance, validation_radius, wing=None):
         """What the analytic model covers; see the module 'Limitations'."""
 
-        return {
-            "psf_model_scope": PSF_MODEL_SCOPE,
-            "wing_light_modeled": False,
+        scope = {
+            "psf_model_scope": PSF_MODEL_SCOPE if wing is None else WING_MODEL_SCOPE,
+            "wing_light_modeled": wing is not None,
             "validation_radius_pixel": float(validation_radius),
             "epsf_stamp": product_provenance.get("epsf_stamp"),
         }
+        if wing is not None:
+            scope.update({
+                "wing_fraction": wing["fraction"],
+                "wing_inner_pixel": wing["inner_pixel"],
+                "wing_outer_pixel": wing["outer_pixel"],
+                # WINGX (light beyond WINGR) is recorded only.
+                "wing_beyond_modeled": False,
+            })
+        return scope
+
+    @staticmethod
+    def _wing(provenance, label):
+        """Wing parameters of a plane with ``psf_wing_model``, else ``None``."""
+        if not provenance.get("psf_wing_model"):
+            return None
+        state = dict(provenance.get("wing") or {})
+        fraction = state.get("fraction")
+        outer = state.get("radius_px")
+        try:
+            fraction = float(fraction)
+            outer = float(outer)
+        except (TypeError, ValueError):
+            raise ProviderRejected(
+                f"{label}: psf_wing_model needs the plane's WINGF and WINGR values"
+            ) from None
+        inner = wing_inner_radius(provenance.get("epsf_stamp"))
+        if not (np.isfinite(fraction) and fraction >= 0 and np.isfinite(outer) and outer > inner):
+            raise ProviderRejected(
+                f"{label}: invalid wing model WINGF={fraction}, WINGR={outer}, inner={inner}"
+            )
+        return {"fraction": fraction, "inner_pixel": float(inner), "outer_pixel": outer}
 
     def _warn_shadowed_manifest(self, request, config):
         if config.psf_manifest is None:
@@ -248,6 +352,7 @@ class SpherexPSFCommonProvider:
         sigma = target_sigma
         if policy == "broaden" and psfq == "MISMATCH" and r80_excess is not None:
             sigma = broadened_sigma(target_sigma, float(r80_excess))
+        wing = self._wing(provenance, label)
 
         source_path = Path(product.source_path).expanduser()
         cache_payload = (
@@ -266,6 +371,7 @@ class SpherexPSFCommonProvider:
             float(config.spatial_ee_tolerance),
             float(config.spatial_r80_tolerance),
             float(config.kernel_centroid_tolerance),
+            None if wing is None else tuple(sorted(wing.items())),
         )
         cache_key = sha256(repr(cache_payload).encode("utf-8")).hexdigest()
         cached = self._resolved_cache.get(cache_key)
@@ -285,10 +391,18 @@ class SpherexPSFCommonProvider:
             np.asarray(sampling.matrix_arcsec, dtype=float) / OVERSAMPLE,
             frame=sampling.frame,
         )
+        if wing is None:
+            data = spherex_prf(sigma, OVERSAMPLE)
+            source_label = f"spherex-psfcommon:sigma={sigma:.6g}"
+        else:
+            data = spherex_wing_prf(
+                sigma, wing["fraction"], wing["inner_pixel"], wing["outer_pixel"], OVERSAMPLE
+            )
+            source_label = f"spherex-psfcommon:sigma={sigma:.6g}+wing={wing['fraction']:.4g}"
         model = self.validator(
-            spherex_prf(sigma, OVERSAMPLE),
+            data,
             oversampled,
-            f"spherex-psfcommon:sigma={sigma:.6g}",
+            source_label,
             edge_tolerance=config.psf_edge_mass_tolerance,
             negative_peak_tolerance=config.negative_peak_tolerance,
             negative_mass_tolerance=config.negative_mass_tolerance,
@@ -304,7 +418,7 @@ class SpherexPSFCommonProvider:
                 "psf_mismatch_policy": policy,
                 "oversample": OVERSAMPLE,
                 "pixel_integrated": True,
-                **self._scope_provenance(provenance, validation_radius),
+                **self._scope_provenance(provenance, validation_radius, wing),
             },
         )
         model.quality.update(metrics)
@@ -317,7 +431,7 @@ class SpherexPSFCommonProvider:
             "psf_grid_tiles": tiles_used,
             "target_sigma_pixel": target_sigma,
             "sigma_pixel": sigma,
-            **self._scope_provenance(provenance, validation_radius),
+            **self._scope_provenance(provenance, validation_radius, wing),
         }
         if len(self._resolved_cache) >= 512:
             self._resolved_cache.pop(next(iter(self._resolved_cache)))
@@ -330,4 +444,9 @@ def _spherex_psfcommon_provider_factory(*, validator):
     return SpherexPSFCommonProvider(validator=validator)
 
 
-__all__ = ["SpherexPSFCommonProvider", "broadened_sigma"]
+__all__ = [
+    "SpherexPSFCommonProvider",
+    "broadened_sigma",
+    "spherex_wing_prf",
+    "wing_inner_radius",
+]

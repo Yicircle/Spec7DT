@@ -11,8 +11,10 @@ with ``I`` the background-subtracted data in native units (ADU) and
 
 where ``N`` is the number of combined frames, taken in this order from
 ``error_model_config.frame_exptime`` (``N = EXPTIME / t_frame``), the header
-(``NCOMBINE``, else the number of SWarp ``FILEnnnn`` cards), and finally the
-100 s / 60 s EXPTIME rule,
+(``NCOMBINE``, else the number of ``IMGnnnnn`` cards as in PHANGS-7DT products,
+else the number of SWarp ``FILEnnnn`` cards), and finally the 100 s / 60 s
+EXPTIME rule, which warns when it sets the gain (0.18: frame exposures can be
+mixed, e.g. 60 s, 100 s and 61-84 s in one PHANGS-7DT coadd),
 
 where ``c = 2/pi`` for a median combine, ``1`` for a mean/average/weighted
 combine, and ``g_eff = EGAIN`` for a summed combine.
@@ -41,6 +43,7 @@ ALTERNATE_FRAME_EXPTIME = 60.0
 MEDIAN_EFFICIENCY = 2.0 / math.pi
 _MEAN_COMBINES = {"MEAN", "AVERAGE", "WEIGHTED"}
 _FILE_CARD = re.compile(r"^FILE\d{4}$")
+_IMG_CARD = re.compile(r"^IMG\d{5}$")
 
 
 def _lookup(mapping, observatory, band=None):
@@ -93,8 +96,9 @@ def frame_exposure(exptime, override=None):
 def header_frame_count(header):
     """Return ``(n_frames, source)`` recorded in a coadd header, or ``(None, None)``.
 
-    ``NCOMBINE`` wins; otherwise the SWarp ``FILEnnnn`` cards (WRITE_FILEINFO)
-    are counted.
+    ``NCOMBINE`` wins; otherwise the ``IMGnnnnn`` cards (one per frame in
+    PHANGS-7DT products, 0.18), then the SWarp ``FILEnnnn`` cards
+    (WRITE_FILEINFO) are counted.
     """
     if header is None:
         return None, None
@@ -102,17 +106,21 @@ def header_frame_count(header):
     if ncombine is not None and _is_multiple(ncombine, 1.0):
         return float(round(ncombine)), "NCOMBINE"
     try:
-        keys = list(header.keys())
+        keys = [str(key).upper() for key in header.keys()]
     except AttributeError:
         return None, None
-    count = sum(1 for key in keys if _FILE_CARD.match(str(key).upper()))
-    return (float(count), "FILE cards") if count else (None, None)
+    for pattern, source in ((_IMG_CARD, "IMG cards"), (_FILE_CARD, "FILE cards")):
+        count = len({key for key in keys if pattern.match(key)})
+        if count:
+            return float(count), source
+    return None, None
 
 
 def frame_count(header, exptime, override=None):
     """Return ``(n_frames, t_frame, source, warning)`` for a coadd.
 
-    ``source`` is ``'config'``, ``'NCOMBINE'``, ``'FILE cards'`` or ``'rule'``.
+    ``source`` is ``'config'``, ``'NCOMBINE'``, ``'IMG cards'``, ``'FILE cards'``
+    or ``'rule'``. The rule always comes with a warning text (0.18).
     """
     if override is not None:
         t_frame = float(override)
@@ -120,8 +128,17 @@ def frame_count(header, exptime, override=None):
     n_frames, source = header_frame_count(header)
     if n_frames is not None:
         return n_frames, exptime / n_frames, source, None
-    t_frame, warning = frame_exposure(exptime)
-    return exptime / t_frame, t_frame, "rule", warning
+    t_frame, ambiguous = frame_exposure(exptime)
+    n_frames = exptime / t_frame
+    warning = (
+        "the header has no NCOMBINE, IMGnnnnn or FILEnnnn cards, so the frame count "
+        f"comes from the 100 s / 60 s EXPTIME rule ({exptime:g} s = {n_frames:g} x "
+        f"{t_frame:g} s). Frame exposures can be mixed (PHANGS-7DT coadds have 60 s, "
+        "100 s and 61-84 s frames); set error_model_config.frame_exptime if this is wrong"
+    )
+    if ambiguous is not None:
+        warning = f"{ambiguous}; {warning}"
+    return n_frames, t_frame, "rule", warning
 
 
 def _truthy(value):
@@ -163,14 +180,17 @@ def effective_gain(header, observatory, config=None, band=None):
     """Return ``(g_eff, n_frames, t_frame, notes)`` for one co-added image.
 
     ``g_eff`` is in e-/ADU of the co-added image, or ``None`` when it cannot be
-    derived. ``notes`` is a tuple of human-readable remarks; the ambiguous frame
-    rule and an unknown combine type also raise a ``RuntimeWarning``.
+    derived. ``notes`` is a tuple of human-readable remarks. The EXPTIME frame
+    rule raises a ``RuntimeWarning`` when its frame count sets ``g_eff``
+    (``EGAIN x frames``; 0.18), and so does an unknown combine type.
     """
     config = ErrorModelConfig.from_value(config)
     header = header if header is not None else {}
     notes = []
+    target = observatory if band is None else f"{observatory}/{band}"
 
     n_frames = t_frame = None
+    rule_warning = None
     exptime = _positive(header.get("EXPTIME"))
     if exptime is not None:
         frame_override = _lookup(config.frame_exptime, observatory, band)
@@ -183,7 +203,7 @@ def effective_gain(header, observatory, config=None, band=None):
             notes.append(f"frame count from header {source}")
         if warning is not None:
             notes.append(warning)
-            warnings.warn(f"{observatory}: {warning}.", RuntimeWarning, stacklevel=2)
+            rule_warning = warning
 
     override = _lookup(config.effective_gain, observatory, band)
     if override is not None:
@@ -200,7 +220,6 @@ def effective_gain(header, observatory, config=None, band=None):
         notes.append("no positive EGAIN in header")
         return None, n_frames, t_frame, tuple(notes)
 
-    target = observatory if band is None else f"{observatory}/{band}"
     marker = effective_gain_marker(header)
     if marker is not None:
         notes.append(f"EGAIN is the effective gain of the coadd ({marker})")
@@ -234,6 +253,8 @@ def effective_gain(header, observatory, config=None, band=None):
             RuntimeWarning,
             stacklevel=2,
         )
+    if rule_warning is not None:
+        warnings.warn(f"{target}: {rule_warning}.", RuntimeWarning, stacklevel=2)
     return efficiency * n_frames * egain, n_frames, t_frame, tuple(notes)
 
 

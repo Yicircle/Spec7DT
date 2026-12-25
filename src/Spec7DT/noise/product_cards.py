@@ -16,6 +16,14 @@ From the NOISECOR HDU header (comment prefixed with ``[NOISECOR]``):
     ``NCSRC`` is kept as ``RHOPROV`` (``Spec7DT.noise.provenance``); the NCORRn
     of the HDU follow from the stored rho and are not copied.
 
+Product version (0.18, form 2 item 8): ``S7PRDVER`` holds the version of the
+product and ``S7PRDSRC`` where it was read, in this order: ``PRODVER`` of the
+flux header, ``PRODVER`` of the ``_err`` header, ``PRODVER`` of the NOISECOR
+HDU (``NCPRDVER``), and the ``NCCODE`` of the NOISECOR HDU for batches without
+``PRODVER`` (``'ed89c971c91b'`` is PHANGS-7DT v1.2). No card is written when
+none of these is present. ``RHOPAIR`` (:func:`Spec7DT.noise.supply.check_error_pair`)
+is kept with them.
+
 These cards describe the product on its native grid; they are not updated by
 PSF matching, registration or binning.
 """
@@ -40,7 +48,12 @@ NOISECOR_CARD_MAP = {
     "ACF_C00": "NCACFC00",
     "PRODVER": "NCPRDVER",
 }
-_EXTRA_KEYS = ("ERRFILE", "ERRHIST", "NCHIST")
+PRODUCT_VERSION_KEY = "S7PRDVER"
+PRODUCT_VERSION_SOURCE_KEY = "S7PRDSRC"
+# NOISECOR code sha -> product batch, for batches that have no PRODVER card.
+KNOWN_PRODUCT_CODES = {"ed89c971c91b": "PHANGS-7DT v1.2"}
+_EXTRA_KEYS = ("ERRFILE", "ERRHIST", "NCHIST", PRODUCT_VERSION_KEY, PRODUCT_VERSION_SOURCE_KEY,
+               "RHOPAIR")
 _TEXT_LIMIT = 68
 
 
@@ -64,11 +77,13 @@ def _comment(header, key):
 
 
 def _set(header, key, value, comment, origin):
-    if key in header and header[key] != value:
-        emit_detail(
-            f"{origin} card {key}={value!r} not copied: the band header already has "
-            f"{key}={header[key]!r}"
-        )
+    if key in header:
+        if header[key] != value:
+            emit_detail(
+                f"{origin} card {key}={value!r} not copied: the band header already has "
+                f"{key}={header[key]!r}"
+            )
+        # The same value is already there: keep that card and its comment (origin).
         return False
     if isinstance(value, str):
         value = value[:_TEXT_LIMIT]
@@ -116,6 +131,27 @@ def copy_noisecor_cards(header, noisecor_header):
     return copied
 
 
+def record_product_version(header):
+    """Write ``S7PRDVER``/``S7PRDSRC`` to ``header``; returns the version or ``None``."""
+    if header is None:
+        return None
+    version = source = None
+    if str(header.get("PRODVER", "") or "").strip():
+        version = str(header["PRODVER"]).strip()
+        source = "_err PRODVER" if _comment(header, "PRODVER").startswith("[_err]") else "PRODVER"
+    elif str(header.get("NCPRDVER", "") or "").strip():
+        version, source = str(header["NCPRDVER"]).strip(), "NOISECOR PRODVER"
+    else:
+        code = str(header.get("NCCODE", "") or "").strip()
+        if code in KNOWN_PRODUCT_CODES:
+            version, source = KNOWN_PRODUCT_CODES[code], f"NCCODE {code}"
+    if version is None:
+        return None
+    header[PRODUCT_VERSION_KEY] = (version[:_TEXT_LIMIT], "Product version (Spec7DT)")
+    header[PRODUCT_VERSION_SOURCE_KEY] = (source, "Where S7PRDVER was read")
+    return version
+
+
 def _plain(value):
     if isinstance(value, bool):
         return value
@@ -138,8 +174,12 @@ def product_noise_cards(header):
 
 
 __all__ = [
+    "KNOWN_PRODUCT_CODES",
     "NOISECOR_CARD_MAP",
+    "PRODUCT_VERSION_KEY",
+    "PRODUCT_VERSION_SOURCE_KEY",
     "copy_error_file_cards",
     "copy_noisecor_cards",
     "product_noise_cards",
+    "record_product_version",
 ]

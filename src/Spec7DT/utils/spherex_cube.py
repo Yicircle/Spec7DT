@@ -16,6 +16,7 @@ from ..handlers.spherex_response import (
 )
 from ..psf.models import ImageProductMetadata, make_product_id
 from ..psf.products import sampling_from_header, wcs_metadata_from_header
+from .effective_wavelength import PROVENANCE_KEY as WAVELENGTH_MAPS_KEY, map_record
 from .reporting import emit_alert, emit_detail
 
 
@@ -439,6 +440,23 @@ def _wing_state(primary):
     }
 
 
+def _check_wing_model_cards(wing, filepath):
+    """``psf_wing_model=True`` needs WINGR and a WINGF value for every detector."""
+    missing = []
+    if wing.get("radius_px") is None:
+        missing.append("WINGR")
+    fractions = tuple(wing.get("fraction") or ())
+    for detector in range(1, 7):
+        value = fractions[detector - 1] if detector <= len(fractions) else None
+        if value is None or not value >= 0:
+            missing.append(f"WINGF{detector}")
+    if missing:
+        raise ValueError(
+            f"psf_wing_model=True needs the PLQVER 6.2 wing cards; {Path(filepath).name} "
+            f"lacks or has invalid {', '.join(missing)}"
+        )
+
+
 def _detector_value(values, detector):
     return values[detector - 1] if 0 < detector <= len(values) else None
 
@@ -660,6 +678,9 @@ def _error_metadata_header(header, quality, state, extbias, partial_fraction, pl
     _set_header(header, "SPXWINGE", wing["error"], "Wing light frac uncertainty")
     _set_header(header, "SPXWINGX", wing["beyond"], "Max wing frac beyond WINGR")
     header["SPXEXTBA"] = (state["wing"]["extbias_applied"], "Product applied EXTBIAS (EXTBAPP)")
+    header["SPXWINGM"] = (
+        bool(state.get("psf_wing_model", False)), "PSF model has the WINGF wing (0.18 opt-in)"
+    )
     header["SPXERRSA"] = (plane_state["errscale_applied"], "ERRSCALE applied to error")
     _set_header(header, "SPXERRSV", plane_state["errscale"], "Error scale used")
     _set_header(header, "SPXERRSS", plane_state["errscale_source"], "Source of the error scale")
@@ -701,6 +722,7 @@ class SpherexMosaicImporter:
         mask_partial_rejection: bool = False,
         apply_errscale: bool = True,
         mask_negative_holes: bool = True,
+        psf_wing_model: bool = False,
     ):
         """Load a SPHEREx mosaic cube as 2-D bands.
 
@@ -724,6 +746,13 @@ class SpherexMosaicImporter:
           unflagged negative L2 outliers with the producer's interim rule
           (:func:`negative_hole_mask`).  Only ``PROJVER < 8`` products need it;
           ``PROJVER >= 8`` products are left untouched.
+        * ``psf_wing_model`` (0.18, opt-in; default off) gives each plane's PSF
+          model the detector's wing: the Gaussian core plus an r^-3 wing between
+          the ePSF stamp edge (``EPSFSTMP``, 3.3 px) and ``WINGR`` (12 px) holding
+          ``WINGF<d>`` of the core light. The safe PSF matcher then matches every
+          band, cube planes included, to the widest model (D6 when present). It
+          needs the PLQVER 6.2 ``WINGF1..6`` and ``WINGR`` cards. ``WINGX`` (light
+          beyond 12 px) stays recorded only.
 
         Product versions are checked and warned about (``PLQVER < 6``,
         ``PROJVER < 7`` or missing, ``NCORRMTH != 'OS-COVARIANCE'``).  The
@@ -742,6 +771,7 @@ class SpherexMosaicImporter:
                 f"psf_mismatch_policy must be one of {PSF_MISMATCH_POLICIES}; "
                 f"got {psf_mismatch_policy!r}"
             )
+        psf_wing_model = bool(psf_wing_model)
         filepath = Path(filepath).expanduser()
         if not filepath.is_file():
             raise FileNotFoundError(f"SPHEREx mosaic not found: {filepath}")
@@ -777,6 +807,13 @@ class SpherexMosaicImporter:
 
             homogenized_state = None
             dropped = []
+            if psf_wing_model and not homogenized:
+                emit_alert(
+                    f"psf_wing_model=True applies only to PSF-homogenized (CUBE-COMMON) cubes; "
+                    f"{filepath.name} is imported without a wing model",
+                    context=f"SPHEREx import {filepath.name}",
+                    dedupe_key=("spherex-wing-native", str(filepath)),
+                )
             if homogenized:
                 homogenized_state = self._homogenized_state(
                     hdul,
@@ -786,6 +823,9 @@ class SpherexMosaicImporter:
                     apply_errscale=bool(apply_errscale),
                     mask_negative_holes=bool(mask_negative_holes),
                 )
+                homogenized_state["psf_wing_model"] = psf_wing_model
+                if psf_wing_model:
+                    _check_wing_model_cards(homogenized_state["wing"], filepath)
                 selected, dropped = self._screen_planes(
                     channels,
                     science,
@@ -849,6 +889,16 @@ class SpherexMosaicImporter:
                     "wl_min_um": channel["wl_min"],
                     "wl_max_um": channel["wl_max"],
                 }
+                # Per-pixel WAVELENGTH_EFF/BANDWIDTH_EFF/WAVELENGTH_STD of a
+                # PSF-homogenized cube, read again at the binning step for the
+                # effective wavelength of each bin (0.18, 14a). Native mosaics
+                # are imported unchanged.
+                wavelength_maps = (
+                    map_record(hdul, filepath, index, self.science_extension)
+                    if homogenized else None
+                )
+                if wavelength_maps is not None:
+                    provenance[WAVELENGTH_MAPS_KEY] = wavelength_maps
                 if homogenized:
                     image, uncertainty, header, plane_state = self._apply_homogenized_plane(
                         hdul[self.science_extension].data,
@@ -891,6 +941,7 @@ class SpherexMosaicImporter:
                         "errscale_applied": plane_state["errscale_applied"],
                         "negative_holes": plane_state["negative_holes"],
                         "epsf_stamp": homogenized_state["epsf_stamp"],
+                        "psf_wing_model": homogenized_state["psf_wing_model"],
                     })
                 image_set.add_array(
                     image,

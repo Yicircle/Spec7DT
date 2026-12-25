@@ -57,6 +57,12 @@ with the exact Spec7DT version that wrote them.
   galaxy centre is reduced to the largest size that fits every band, with one
   alert per galaxy, instead of raising `ValueError`. `TRIMREQ` records the
   requested size.
+- SWarp manifest order: images are listed from the finest pixel scale to the
+  coarsest, whatever the loading order. SWarp 2.41.5 takes its automatic
+  oversampling from the first image. With a SPHEREx cube loaded before 7DT,
+  0.17 decimated the 7DT images (one sample per output pixel, about 12× the
+  noise, with errors and rho propagated as if averaged) without an alert. The
+  notebook loads 7DT first, so its results do not change.
 - Invalid pixels stay invalid through registration, binning and the catalogue
   (P3, strict). In 0.17 SWarp wrote 0 ± 0 where no valid input fell and filled
   partly covered pixels with the mean of the valid part. The S/N mask then passed
@@ -67,7 +73,15 @@ with the exact Spec7DT version that wrote them.
     including 146–210 px per band whose flux is not 0. Without `_err`, the
     estimated error map is 0 where the flux is exactly 0, so those pixels are
     invalid too.
-  - PSF convolution counts a zero error as missing support, like NaN.
+  - PSF convolution: a zero or NaN error counts as missing support, like a NaN
+    flux, and the flux of such pixels is not used. Flux and error share one
+    mask: an output pixel is NaN when invalid input, or the image edge,
+    carries more than `SafePSFConfig.support_tolerance` of the |kernel| weight.
+    The default is now 1 %; it was 1e-6, so any kernel overlap counted. On
+    NGC3627 m500 with a 16.7″ target, the 64 maskfilled holes (159 px) made
+    529 000 native pixels NaN before. Now only the 86-px saturated star does,
+    with 2 401 px. Nearby pixels are at most 1 % low. New cards `PSFINVTL` and
+    `NPSFINV`.
   - Registration: inputs with invalid pixels also send a 0/1 validity map
     through SWarp, listed after all images. Output pixels that are not wholly
     valid input are NaN in flux and error: validity below 1, zero SWarp weight,
@@ -102,9 +116,20 @@ with the exact Spec7DT version that wrote them.
   manifest and log; failed runs keep everything.
 - Checkpoints (`save_checkpoints=True`) default to `./Spec7DT/runs/<run>`
   under the current working directory instead of the first input's folder.
-- SWarp `NTHREADS` follows `OMP_NUM_THREADS`. When that is unset, the
-  `default.swarp` value (16) is used. `Register.swarp(nthreads=)` overrides
-  both.
+- SWarp `NTHREADS` is taken, in this order, from `Register.swarp(nthreads=)`,
+  the new `SPEC7DT_SWARP_THREADS` environment variable, `OMP_NUM_THREADS`, and
+  the `default.swarp` value (16). With `SPEC7DT_SWARP_THREADS`, SWarp can use
+  several threads while BLAS is pinned with `OMP_NUM_THREADS=1`. An invalid
+  value raises an alert and is skipped.
+- Frame count for estimated error maps: the `IMGnnnnn` cards (one per frame in
+  PHANGS-7DT products) are counted after `NCOMBINE` and before `FILEnnnn`.
+  NGC3627 m500 gets 120 × 60 s instead of 72 × 100 s from the EXPTIME rule.
+  The rule now always warns when its count sets the gain, because frame
+  exposures can be mixed (60 s, 100 s, 61–84 s). It does not warn when the gain
+  is an effective EGAIN, which does not use the count.
+- The warning for a missing or ignored `_err` file says that the estimated
+  error map has no 1/weight term, so it does not follow depth changes between
+  pixels.
 - Safe PSF kernel step (`SafePointSpreadFunction.prepare`) is faster, with the
   same kernels and the same target width:
   - Bands whose PSF and pixel sampling are identical (e.g. the planes of a
@@ -152,7 +177,68 @@ with the exact Spec7DT version that wrote them.
   files per image, keyed by path, file name, stem, `(galaxy, observatory,
   band)` or `'galaxy/observatory/band'`. Unmatched keys, unreadable files, and
   files shadowed by a NOISECOR all raise alerts. The checkpoint manifest is
-  unchanged.
+  unchanged. When the flux header has `BACKSIG`, an unnormalised ACF is used
+  only if C(0,0) = `BACKSIG²` within 1 %; otherwise it raises an alert and the
+  next rho source is tried.
+- Sidecar rho file `<flux stem>_noisecor.fits` next to the flux file
+  (`RHOSRC = 'NOISECOR-SIDECAR'`). It is read after the `_err` NOISECOR HDU,
+  and `queryAllImages` does not load it as an image.
+- `RHOPAIR` checks a NOISECOR rho against the `_err` file. Its block factors
+  must match the `NCORRn` cards within 1e-3, and `NCCODE`/`NCSRC` must agree
+  when the `_err` header has them. A mismatch, or an `_err` `FLUXMAP` naming
+  another flux file, raises an alert; the rho is still used. All 20 NGC3627
+  bands are `OK`.
+- Product version: `S7PRDVER`, with its origin in `S7PRDSRC`. It is the first
+  of: flux `PRODVER`, `_err` `PRODVER`, NOISECOR `PRODVER`, and the NOISECOR
+  `NCCODE` (`'ed89c971c91b'` is PHANGS-7DT v1.2). Both cards are kept in
+  `product_noise`. A product noise card whose value is already on the band
+  header now keeps the existing card and its comment.
+- Sky around the galaxy (opt-in), on the final grid. These are bins beyond r0
+  times the R25 ellipse from `galaxy_metadata` (`r25_arcsec`, `pa_deg`,
+  `axis_ratio`, optional `sky_r0`), without invalid or user-masked bins and
+  without sources (S/N stack of all bands).
+  - `BackgroundConfig(residual_region='r25')`: the residual background step
+    subtracts the 3σ-clipped mean of these bins from every band. It uses the
+    same estimator for 7DT and SPHEREx and runs without the `background` and
+    `cutout` processes. Cards `SKYREG`, `SKYNBIN`, `SKYCONST`.
+  - `ErrorModelConfig(background_term=("7DT",))`: additive sky background term.
+    Bin errors become `sqrt(max(ERR_CHI, 1)^2 err^2 + sigma_b^2)`, with sigma_b
+    measured in the same bins. Total rows use `(N delta0)^2` instead. With fewer
+    than 1000 sky pixels, sigma_b comes from the product header (`BLKB16`,
+    `NCORR16`, `ERR_CHI`, `SIG_SKY`), with an alert. Cards `SIGBGRID`,
+    `SIGBSRC`, `DELTA0`, `ERRCHIF`. It replaces the multiplicative `BLKBn`
+    scaling planned in 0.18 item 18.
+  - Error-model fields `sigma_b`, `sigma_b_source`, `delta0`, `err_chi_factor`
+    (also `<GAL>_ERRMODEL` columns), and a `background` column in
+    `error_components` when used.
+  - New cards `PXSCLIN` (pixel scale before registration) and `BINSIZE`.
+- Opt-in SPHEREx wing model (item 14b, option A):
+  `querySpherexCube(..., psf_wing_model=False)`.
+  - When on, each plane's PSF model is the Gaussian core plus an r⁻³ wing from
+    the ePSF stamp edge (3.3 px) to `WINGR` (12 px), holding `WINGF<d>` of the
+    core light.
+  - The safe matcher matches every band to the widest model (D6 when loaded), so
+    7DT images and D1–D5 planes get the difference as a kernel. The cube planes
+    are then convolved and their rho changes.
+  - `WINGX` stays recorded only. Cards `SPXWINGM`; provenance
+    `wing_light_modeled`, `wing_fraction`, `wing_inner_pixel`,
+    `wing_outer_pixel`.
+  - Off by default until checked on stars.
+- Safe PSF matching: a binned kernel solve whose largest kernel still has too
+  much edge mass is retried once. The retry is sized from the target's support,
+  may use up to `2 max_kernel_size + 1` binned pixels, and removes the solver's
+  flat floor (the median of the kernel edge, about 4e-7 per pixel). Solves
+  that pass without it are unchanged. This is needed for wing targets: on
+  NGC3627 the 7DT → D6 kernel is 345 px, with L1 0.79 % and EE 0.32 %.
+- Effective wavelength of each catalogue bin for PSF-homogenized SPHEREx cube
+  planes (item 14a). At the binning step the cube's `WAVELENGTH_EFF`,
+  `BANDWIDTH_EFF` and `WAVELENGTH_STD` maps are read and averaged in each bin
+  with `max(flux, 0)` weights (unweighted, flag 1, when the weights sum to
+  ≤ 0). The CIGALE table is unchanged. The values go into
+  `df.attrs["spec7dt_effective_wavelength"]` and a `<GAL>_LAMEFF` table per
+  galaxy in FITS catalogues, with Total rows. They are saved in checkpoints
+  (`LAMEFF` HDU) and read back with `read_catalog_effective_wavelength`. On
+  NGC3627, one 3×3 bin of m1905 matches a hand calculation (1.91454 µm).
 - `Spec7DT.noise.correlation.fit_block_factors`: an isotropic rho fitted to
   block factors (NCORRn cards). It reproduces the NGC3627 NOISECOR block
   factors within 3.3 % for n ≤ 16.

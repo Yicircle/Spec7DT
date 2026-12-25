@@ -77,6 +77,7 @@ class GalaxyImageSet:
         self._psf_ensembles = {}
         self._product_metadata = {}
         self._noise_correlation = {}
+        self._wavelength_maps = {}
         self._cutout_shape = {}
         self._obs = {}
         self._files = {}
@@ -212,7 +213,8 @@ class GalaxyImageSet:
         if not err_name.exists():
             warnings.warn(
                 f"Error File {err_name} not found. Marking the error map as missing; "
-                "execute_pipeline() will estimate it from the background RMS."
+                f"execute_pipeline() will estimate it from the background RMS. "
+                f"{_ERROR_ESTIMATE_LIMIT}."
             )
             self._error[galaxy_name][observatory][band] = None
             self._error_source[galaxy_name][observatory][band] = "missing"
@@ -230,7 +232,7 @@ class GalaxyImageSet:
             if reason is not None:
                 emit_alert(
                     f"error map {err_name} {reason}; it is ignored and the error is "
-                    f"re-estimated as {_ERROR_ESTIMATE_METHOD}",
+                    f"re-estimated as {_ERROR_ESTIMATE_METHOD}. {_ERROR_ESTIMATE_LIMIT}",
                     context=f"{galaxy_name}/{observatory}/{band}",
                     dedupe_key=("error-file-ignored", str(err_name)),
                 )
@@ -270,10 +272,12 @@ class GalaxyImageSet:
         band,
         noise_correlation_files,
     ):
-        """Steps 2-4 of the rho supply (:mod:`Spec7DT.noise.supply`) for a loaded image.
+        """Steps 2-5 of the rho supply (:mod:`Spec7DT.noise.supply`) for a loaded image.
 
         Step 1 (the flux file's NOISECOR) ran in :meth:`_restore_noise_correlation`.
-        Spec7DT checkpoints and outputs that already record ``RHOSRC`` are left alone.
+        Then the rho is checked against the ``_err`` file (``RHOPAIR``) and the
+        product version is recorded (``S7PRDVER``). Spec7DT checkpoints and
+        outputs that already record ``RHOSRC`` are left alone.
         """
         from ..noise.provenance import (
             RHOSRC_KEY,
@@ -281,12 +285,16 @@ class GalaxyImageSet:
             rho_origin_label,
             update_rho_processing,
         )
+        from ..noise.product_cards import copy_noisecor_cards, record_product_version
         from ..noise.supply import (
             NOISECOR_MATCH_TOLERANCE,
             NoiseCorrelationFiles,
+            check_acf_zero_lag,
+            check_error_pair,
             correlation_difference,
             fit_error_cards,
             read_correlation_file,
+            sidecar_path,
         )
         from .checkpoint import _read_noise_correlation
 
@@ -330,12 +338,42 @@ class GalaxyImageSet:
                         )
                 else:
                     store(error_rho, "NOISECOR-ERR", rho_origin_label(error_rho.source))
-                    from ..noise.product_cards import copy_noisecor_cards
-
                     copy_noisecor_cards(header, error_noisecor_header)
                     has_rho = True
 
-        # 3. ACF / rho file given to the loader.
+        # 3. Sidecar <flux stem>_noisecor.fits (0.18).
+        sidecar = sidecar_path(filepath)
+        if sidecar.is_file():
+            try:
+                sidecar_rho, sidecar_header = read_correlation_file(sidecar)
+            except (OSError, ValueError) as exc:
+                emit_alert(
+                    f"noise-correlation sidecar {sidecar.name} could not be read ({exc}); it is ignored",
+                    context=target,
+                    dedupe_key=("noisecor-sidecar-unreadable", str(sidecar)),
+                )
+            else:
+                if has_rho:
+                    current = self.get_noise_correlation(galaxy_name, observatory, band)
+                    difference = correlation_difference(current, sidecar_rho)
+                    if difference > NOISECOR_MATCH_TOLERANCE:
+                        emit_alert(
+                            f"the sidecar {sidecar.name} differs from the band's rho "
+                            f"(RHOSRC={header.get(RHOSRC_KEY) if header is not None else '?'}; "
+                            f"block factors by up to {100 * difference:.2g} %), which is used",
+                            context=target,
+                            dedupe_key=("noisecor-sidecar-differs", target),
+                        )
+                else:
+                    store(sidecar_rho, "NOISECOR-SIDECAR", rho_origin_label(sidecar_rho.source))
+                    copy_noisecor_cards(header, sidecar_header)
+                    emit_detail(
+                        f"Noise correlation {target}: from the sidecar {sidecar.name} "
+                        f"(sum(rho)={sidecar_rho.total():.3f})"
+                    )
+                    has_rho = True
+
+        # 4. ACF / rho file given to the loader.
         if isinstance(noise_correlation_files, (str, Path)):
             acf_path = Path(noise_correlation_files).expanduser()
         elif noise_correlation_files:
@@ -360,7 +398,9 @@ class GalaxyImageSet:
                 )
             else:
                 try:
-                    correlation, _ = read_correlation_file(acf_path)
+                    correlation, _, zero_lag = read_correlation_file(
+                        acf_path, return_zero_lag=True
+                    )
                 except (OSError, ValueError) as exc:
                     emit_alert(
                         f"noise_correlation_files: {acf_path} could not be read ({exc}); it is ignored",
@@ -368,18 +408,32 @@ class GalaxyImageSet:
                         dedupe_key=("acf-file-unreadable", str(acf_path)),
                     )
                 else:
-                    store(correlation, "ACF-FILE", acf_path.name)
-                    emit_detail(
-                        f"Noise correlation {target}: from {acf_path.name} "
-                        f"({correlation.rho.shape[0]} px, sum(rho)={correlation.total():.3f})"
-                    )
-                    has_rho = True
+                    if check_acf_zero_lag(zero_lag, header, acf_path.name, target):
+                        store(correlation, "ACF-FILE", acf_path.name)
+                        emit_detail(
+                            f"Noise correlation {target}: from {acf_path.name} "
+                            f"({correlation.rho.shape[0]} px, sum(rho)={correlation.total():.3f})"
+                        )
+                        has_rho = True
 
-        # 4. Fit to the NCORRn cards of the _err header.
+        # 5. Fit to the NCORRn cards of the _err header.
         if not has_rho and error_header is not None:
             fitted, provenance = fit_error_cards(error_header, target, Path(error_path).name)
             if fitted is not None:
                 store(fitted, "NCORR-FIT", provenance)
+
+        if error_header is not None:
+            check_error_pair(
+                header,
+                self.get_noise_correlation(galaxy_name, observatory, band)
+                if self.has_noise_correlation(galaxy_name, observatory, band)
+                else None,
+                error_header,
+                Path(filepath).name,
+                Path(error_path).name,
+                target,
+            )
+        record_product_version(header)
 
     def _restore_noise_correlation(self, filepath, galaxy_name, observatory, band):
         """Restore the rho of a Spec7DT checkpoint/output FITS (``NOISECOR`` HDU), if any."""
@@ -827,6 +881,7 @@ class GalaxyImageSet:
             "_psf_ensembles",
             "_product_metadata",
             "_noise_correlation",
+            "_wavelength_maps",
         ):
             destination = getattr(self, attribute, None)
             if destination is None:
@@ -948,6 +1003,27 @@ class GalaxyImageSet:
         self._noise_correlation_tree().setdefault(galaxy_name, {}).setdefault(observatory, {})[
             band
         ] = noise_correlation
+        self._invalidate_last_catalog()
+
+    def _wavelength_map_tree(self):
+        """Binned effective-wavelength maps (0.18, 14a), also for legacy unpickled instances."""
+        if not hasattr(self, "_wavelength_maps"):
+            self._wavelength_maps = {}
+        return self._wavelength_maps
+
+    def get_wavelength_maps(self, galaxy_name, observatory, band):
+        """The band's :class:`~Spec7DT.utils.effective_wavelength.BinnedWavelengthMaps`, or ``None``."""
+        return self._wavelength_map_tree().get(galaxy_name, {}).get(observatory, {}).get(band)
+
+    def set_wavelength_maps(self, galaxy_name, observatory, band, maps):
+        """Store (or with ``None`` remove) the band's binned effective-wavelength maps."""
+        if not all([galaxy_name, observatory, band]):
+            raise KeyError("Specify galaxy, observatory, and band.")
+        bands = self._wavelength_map_tree().setdefault(galaxy_name, {}).setdefault(observatory, {})
+        if maps is None:
+            bands.pop(band, None)
+        else:
+            bands[band] = maps
         self._invalidate_last_catalog()
 
     @property
@@ -1338,7 +1414,6 @@ class Parsers:
         return None
     
 
-# File stems ending with these suffixes are companions of an image, not images.
 # How execute_pipeline() estimates a missing error map (reduction/background.py).
 _ERROR_ESTIMATE_METHOD = (
     "the local sky RMS (photutils Background2D with 3-sigma clipping; sources are masked "
@@ -1346,7 +1421,13 @@ _ERROR_ESTIMATE_METHOD = (
     "plus the source Poisson term when a gain is known (see BackgroundConfig.error_mode "
     "and ErrorModelConfig)"
 )
-_AUXILIARY_IMAGE_SUFFIXES = ("_err", "_flags")
+# What such an estimate lacks (0.18, form 2 item 6).
+_ERROR_ESTIMATE_LIMIT = (
+    "Unlike a product error map, the estimate has no 1/weight term, so it does not "
+    "follow depth changes between pixels (e.g. at coadd edges or between dithers)"
+)
+# File stems ending with these suffixes are companions of an image, not images.
+_AUXILIARY_IMAGE_SUFFIXES = ("_err", "_flags", "_noisecor")
 
 
 def _is_auxiliary_image(path):
@@ -1434,13 +1515,15 @@ class ImageQuery():
         mask_partial_rejection=False,
         apply_errscale=True,
         mask_negative_holes=True,
+        psf_wing_model=False,
     ):
         """Load one or more glob-matched SPHEREx cubes as 2-D bands.
 
         ``drop_flagged_planes``, ``psf_mismatch_policy``,
-        ``mask_partial_rejection``, ``apply_errscale`` and
-        ``mask_negative_holes`` apply only to PSF-homogenized
-        (``PSFMODE='CUBE-COMMON'``) cubes; see :meth:`SpherexMosaicImporter.load`.
+        ``mask_partial_rejection``, ``apply_errscale``,
+        ``mask_negative_holes`` and ``psf_wing_model`` (0.18, opt-in) apply only
+        to PSF-homogenized (``PSFMODE='CUBE-COMMON'``) cubes; see
+        :meth:`SpherexMosaicImporter.load`.
         """
         from .spherex_cube import SpherexMosaicImporter
 
@@ -1480,6 +1563,7 @@ class ImageQuery():
                 mask_partial_rejection=mask_partial_rejection,
                 apply_errscale=apply_errscale,
                 mask_negative_holes=mask_negative_holes,
+                psf_wing_model=psf_wing_model,
             )
             loaded_dropped = getattr(loaded, "_spherex_dropped_planes", None)
             if loaded_dropped is not None:

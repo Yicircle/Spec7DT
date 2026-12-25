@@ -5,6 +5,7 @@
 
     ``NOISECOR``      NOISECOR HDU of the flux file
     ``NOISECOR-ERR``  NOISECOR HDU of the ``_err`` file
+    ``NOISECOR-SIDECAR``  ``<flux name>_noisecor.fits`` next to the flux file
     ``ACF-FILE``      external rho file given to the loader
     ``NCORR-FIT``     rho fitted to NCORRn header cards
     ``SKY-L<n>``      measured on sky, largest lag ``n``
@@ -38,6 +39,7 @@ RHOPROC_KEY = "RHOPROC"
 RHO_SOURCES = (
     "NOISECOR",
     "NOISECOR-ERR",
+    "NOISECOR-SIDECAR",
     "ACF-FILE",
     "NCORR-FIT",
     "WHITE",

@@ -18,7 +18,16 @@ from ..noise.config import ErrorModelConfig
 from ..noise.correlation import NoiseCorrelation, region_variance
 from ..noise.provenance import rho_source_from_header
 from ..noise.product_cards import product_noise_cards
-from .reporting import emit_alert
+from .effective_wavelength import (
+    EFFECTIVE_WAVELENGTH_KEY,
+    LAMEFF_EXTNAME_SUFFIX,
+    EffectiveWavelengthTable,
+    catalog_effective_wavelength,
+    catalogue_maps,
+    table_entry,
+    table_hdus as effective_wavelength_hdus,
+)
+from .reporting import emit_alert, emit_detail
 from .spherex_cube import parse_syscorr, syscorr_problems
 from .unit import INVALID_ERROR_FILL
 
@@ -112,11 +121,14 @@ class inputGenerator:
         ordered_data_columns = []
         galaxy_models = {}
         invalid_counts = {}
+        # Per galaxy: (kept flat pixel indices, {flux column: binned maps}) (0.18, 14a).
+        wavelength_sources = {}
 
         for galaxy, observatories in image_set.data.items():
             data_dict = {}
             column_pairs = []
             band_models = {}
+            band_wavelengths = {}
             expected_size = None
             galaxy_shape = None
 
@@ -155,6 +167,17 @@ class inputGenerator:
                     band_models[flux_column] = band_error_model(
                         image_set, galaxy, observatory, band, config
                     )
+                    wavelength_maps = catalogue_maps(
+                        image_set,
+                        galaxy,
+                        observatory,
+                        band,
+                        (getattr(image_set, "header", None) or {})
+                        .get(galaxy, {}).get(observatory, {}).get(band),
+                        values.shape,
+                    )
+                    if wavelength_maps is not None:
+                        band_wavelengths[flux_column] = wavelength_maps
                     for column in (flux_column, error_column):
                         if column not in ordered_data_columns:
                             ordered_data_columns.append(column)
@@ -196,6 +219,14 @@ class inputGenerator:
                         invalid_counts.setdefault(str(galaxy), {})[flux_column] = (
                             int(np.count_nonzero(bad)), int(bad.size)
                         )
+                    # Sky background term (0.18, opt-in): max(ERR_CHI, 1) and sigma_b
+                    # are part of the statistical error, also for the S/N mask.
+                    band_model = band_models[flux_column]
+                    if band_model.get("sigma_b") or band_model.get("err_chi_factor", 1.0) != 1.0:
+                        stat = local_df[error_column].to_numpy(dtype=np.float64)
+                        local_df[error_column] = _apply_background_term(stat, band_model).astype(
+                            np.float32
+                        )
                     # S/N mask on the statistical error only.
                     mask = local_df[error_column] > 0.5 * local_df[flux_column]
                     local_df.loc[mask, [flux_column, error_column]] = np.nan
@@ -209,6 +240,12 @@ class inputGenerator:
 
             galaxy_frames.append(local_df)
             galaxy_models[str(galaxy)] = {"shape": galaxy_shape, "bands": band_models}
+            if band_wavelengths:
+                wavelength_sources[str(galaxy)] = (
+                    local_df["id"].tolist(),
+                    local_df.index.to_numpy(),
+                    band_wavelengths,
+                )
 
         if galaxy_frames:
             df = pd.concat(galaxy_frames, ignore_index=True, sort=False)
@@ -240,6 +277,15 @@ class inputGenerator:
             df.attrs[EXTINCTION_KEY] = extinction
         if invalid_counts:
             df.attrs[INVALID_PIXELS_KEY] = _report_invalid_entries(invalid_counts, column_names)
+        if wavelength_sources:
+            df.attrs[EFFECTIVE_WAVELENGTH_KEY] = EffectiveWavelengthTable({
+                galaxy: table_entry(
+                    ids,
+                    row_index,
+                    {column_names.get(column, column): maps for column, maps in maps_by_column.items()},
+                )
+                for galaxy, (ids, row_index, maps_by_column) in wavelength_sources.items()
+            })
         return df
 
 
@@ -427,6 +473,7 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
 
     zero_point = _band_zero_point(header)
     return {
+        **_band_background_term(header),
         "observatory": str(observatory),
         "band": str(band),
         "f_sys_plane": float(f_plane),
@@ -441,6 +488,36 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
         **zero_point,
         "product_noise": product_noise_cards(header),
     }
+
+
+def _band_background_term(header):
+    """Sky background term of a band (0.18; cards of the 'r25' residual step).
+
+    ``sigma_b`` (per bin, final unit) is added to the bin errors with
+    ``err_chi_factor = max(ERR_CHI, 1)``; ``delta0`` is the zero-level error per bin
+    of Total rows. All ``None`` (factor 1) when the term is not used.
+    """
+    factor = _finite_float(_header_get(header, "ERRCHIF"))
+    sigma_b = _finite_float(_header_get(header, "SIGBGRID"))
+    source = _header_get(header, "SIGBSRC")
+    return {
+        "sigma_b": sigma_b,
+        "sigma_b_source": str(source) if source else None,
+        "delta0": _finite_float(_header_get(header, "DELTA0")),
+        "err_chi_factor": 1.0 if factor is None else float(factor),
+    }
+
+
+def _apply_background_term(stat, band_model):
+    """Bin errors with the sky background term: sqrt(f^2 s^2 + sigma_b^2) (0.18)."""
+    factor = float(band_model.get("err_chi_factor") or 1.0)
+    sigma_b = band_model.get("sigma_b")
+    if factor == 1.0 and not sigma_b:
+        return stat
+    variance = (factor * stat) ** 2
+    if sigma_b:
+        variance = variance + float(sigma_b) ** 2
+    return np.sqrt(variance)
 
 
 def _band_zero_point(header):
@@ -542,6 +619,19 @@ def _recover_statistical_error(flux, error, fraction_sq):
     return stat
 
 
+def _recover_propagated_error(flux, error, band_model):
+    """Statistical error before the sky background term (rho-propagated part only)."""
+    stat = _recover_statistical_error(flux, error, _systematic_fraction_sq(band_model))
+    factor = float(band_model.get("err_chi_factor") or 1.0)
+    sigma_b = band_model.get("sigma_b")
+    if factor == 1.0 and not sigma_b:
+        return stat
+    variance = stat ** 2
+    if sigma_b:
+        variance = np.maximum(variance - float(sigma_b) ** 2, 0.0)
+    return np.sqrt(variance) / factor
+
+
 def _band_rho(band_model):
     return np.asarray(band_model.get("rho") or [[1.0]], dtype=np.float64)
 
@@ -552,9 +642,13 @@ def _is_white(rho):
 
 def _modelled_total_error(flux, error, pixel_index, shape, band_model, correlated,
                           label="total"):
-    """Integrated error: hypot(s_T, sqrt(f_p^2 + f_g^2) |F_T|) with correlated s_T."""
+    """Integrated error: hypot(s_T, sqrt(f_p^2 + f_g^2) |F_T|) with correlated s_T.
+
+    With the sky background term (0.18) ``s_T^2 = f^2 s_rho^2 + (N delta0)^2``:
+    the per-bin sigma_b is replaced by the zero-level term of the N summed bins.
+    """
     fraction_sq = _systematic_fraction_sq(band_model)
-    stat = _recover_statistical_error(flux, error, fraction_sq)
+    stat = _recover_propagated_error(flux, error, band_model)
     rho = _band_rho(band_model)
     white_variance = float(np.nansum(stat ** 2))
     stat_total = float(np.sqrt(white_variance))
@@ -576,9 +670,26 @@ def _modelled_total_error(flux, error, pixel_index, shape, band_model, correlate
                 context=label,
                 dedupe_key=("total-nonpositive-variance", label),
             )
+    stat_total = _total_background_term(stat_total, stat, band_model)
     flux_total = float(np.nansum(flux))
     sys_total = float(np.sqrt(fraction_sq)) * abs(flux_total)
     return stat_total if sys_total == 0 else float(np.hypot(stat_total, sys_total))
+
+
+def _total_zero_level(stat, band_model):
+    """(N delta0) of a Total row: N summed bins with a finite error (0 without the term)."""
+    delta0 = band_model.get("delta0")
+    if not delta0:
+        return 0.0
+    return float(np.count_nonzero(np.isfinite(stat))) * float(delta0)
+
+
+def _total_background_term(stat_total, stat, band_model):
+    factor = float(band_model.get("err_chi_factor") or 1.0)
+    zero_level = _total_zero_level(stat, band_model)
+    if factor == 1.0 and zero_level == 0.0:
+        return stat_total
+    return float(np.hypot(factor * stat_total, zero_level))
 
 
 def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
@@ -591,6 +702,11 @@ def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
     ``sys_plane = f_sys_plane |F|`` and ``sys_group = f_sys_group |F|``. Rows
     whose flux or error is invalid have NaN components. ``<galaxy>_Total`` rows
     are decomposed the same way.
+
+    When a band has the sky background term (0.18), a ``background`` column is
+    added: ``sigma_b`` for bin rows and ``N delta0`` for Total rows, with ``stat``
+    the remaining statistical part (``error^2 = stat^2 + background^2 +
+    sys_plane^2 + sys_group^2``).
     """
     model = error_model if error_model is not None else catalog_error_model(source)
     if not model:
@@ -613,11 +729,13 @@ def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
         return values
 
     pieces = []
+    with_background = False
     for galaxy, galaxy_model in model.get("galaxies", {}).items():
         mask = (row_galaxies == galaxy).to_numpy()
         if not mask.any():
             continue
         identifiers = frame.loc[mask, "id"].astype(str).to_numpy()
+        is_total = np.array([bool(_TOTAL_ID_PATTERN.fullmatch(name)) for name in identifiers])
         for flux_column, band_model in galaxy_model.get("bands", {}).items():
             error_column = band_model.get("error_column")
             if flux_column not in frame.columns or error_column not in frame.columns:
@@ -628,18 +746,31 @@ def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
             flux[invalid] = np.nan
             error[invalid] = np.nan
             stat = _recover_statistical_error(flux, error, _systematic_fraction_sq(band_model))
+            sigma_b = float(band_model.get("sigma_b") or 0.0)
+            delta0 = float(band_model.get("delta0") or 0.0)
+            background = np.zeros_like(stat)
+            if sigma_b or delta0:
+                with_background = True
+                n_bins = int(np.count_nonzero(np.isfinite(error) & ~is_total))
+                background[~is_total] = sigma_b
+                background[is_total] = n_bins * delta0
+                background[invalid] = np.nan
+                stat = np.sqrt(np.maximum(stat ** 2 - background ** 2, 0.0))
             pieces.append(pd.DataFrame({
                 "id": identifiers,
                 "column": flux_column,
                 "flux": flux,
                 "error": error,
                 "stat": stat,
+                "background": background,
                 "sys_plane": float(band_model.get("f_sys_plane") or 0.0) * np.abs(flux),
                 "sys_group": float(band_model.get("f_sys_group") or 0.0) * np.abs(flux),
                 "group": band_model.get("group"),
                 "detector": band_model.get("detector"),
             }))
     columns = ["id", "column", "flux", "error", "stat", "sys_plane", "sys_group", "group", "detector"]
+    if with_background:
+        columns.insert(columns.index("stat") + 1, "background")
     if not pieces:
         return pd.DataFrame(columns=columns)
     return pd.concat(pieces, ignore_index=True)[columns]
@@ -683,6 +814,11 @@ def _error_model_hdus(error_model, galaxies, filter_columns):
                 "ezp_used": _nan_if_none(band_model.get("ezp_used")),
                 # _err / NOISECOR cards of the product ("{}" when none; Spec7DT 0.18).
                 "product_noise": json.dumps(band_model.get("product_noise") or {}),
+                # Sky background term (NaN / "" / 1 when not used; Spec7DT 0.18).
+                "sigma_b": _nan_if_none(band_model.get("sigma_b")),
+                "sigma_b_source": str(band_model.get("sigma_b_source") or ""),
+                "delta0": _nan_if_none(band_model.get("delta0")),
+                "err_chi_factor": float(band_model.get("err_chi_factor") or 1.0),
             })
         if not rows:
             continue
@@ -756,6 +892,7 @@ def read_catalog_error_model(path):
                     **_rho_source_from_row(row, table.colnames),
                     **_zero_point_from_row(row, table.colnames),
                     **_product_noise_from_row(row, table.colnames),
+                    **_background_term_from_row(row, table.colnames),
                 }
             galaxies[str(hdu.header["EMGAL"])] = {
                 "shape": [int(hdu.header["EMNY"]), int(hdu.header["EMNX"])],
@@ -785,6 +922,18 @@ def _product_noise_from_row(row, colnames):
     except ValueError:
         value = {}
     return {"product_noise": value if isinstance(value, dict) else {}}
+
+
+def _background_term_from_row(row, colnames):
+    """Sky background term of an ERRMODEL row (columns absent before 0.18)."""
+    if "sigma_b" not in colnames:
+        return {}
+    return {
+        "sigma_b": _finite_float(row["sigma_b"]),
+        "sigma_b_source": str(row["sigma_b_source"]).strip() or None,
+        "delta0": _finite_float(row["delta0"]),
+        "err_chi_factor": float(row["err_chi_factor"]),
+    }
 
 
 def _galaxy_error_model(error_model, galaxy):
@@ -1013,6 +1162,12 @@ def concat_catalogs(catalogs, **concat_kwargs) -> pd.DataFrame:
             extinction.setdefault(galaxy, {}).update(bands)
     if extinction:
         result.attrs[EXTINCTION_KEY] = extinction
+    wavelength_tables = [
+        table for table in (catalog_effective_wavelength(catalog) for catalog in catalogs)
+        if table is not None
+    ]
+    if wavelength_tables:
+        result.attrs[EFFECTIVE_WAVELENGTH_KEY] = EffectiveWavelengthTable.merged(wavelength_tables)
     models = [catalog_error_model(catalog) for catalog in catalogs]
     present = [model for model in models if model]
     if not present:
@@ -1622,7 +1777,9 @@ def write_image_set_catalog(
 
     FITS output gets one ``<GAL>_ERRMODEL`` table per galaxy when the catalog
     carries error-model metadata (see :func:`read_catalog_error_model`); ASCII
-    drilling sidecars carry it under ``error_model``.
+    drilling sidecars carry it under ``error_model``. With SPHEREx cube planes it
+    also gets one ``<GAL>_LAMEFF`` table per galaxy, the effective wavelength of
+    each row (see :func:`~Spec7DT.utils.effective_wavelength.read_catalog_effective_wavelength`).
     """
     output_path = Path(output_path)
     output_format = _normalize_catalog_format(output_path, format)
@@ -1636,6 +1793,7 @@ def write_image_set_catalog(
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     error_model = catalog_error_model(catalog_frame)
+    wavelength_table = catalog_effective_wavelength(catalog_frame)
     drilling_metadata = (
         _build_drilling_metadata(
             image_set,
@@ -1692,9 +1850,19 @@ def write_image_set_catalog(
             hdus.extend(_drilling_metadata_hdus(drilling_metadata))
         if error_model:
             hdus.extend(_error_model_hdus(error_model, galaxy_catalogs, filter_columns))
+        if wavelength_table is not None:
+            hdus.extend(effective_wavelength_hdus(
+                wavelength_table, galaxy_catalogs, _safe_output_component, invalid_values
+            ))
 
         fits.HDUList(hdus).writeto(output_path, overwrite=overwrite)
         return [output_path]
+
+    if wavelength_table is not None:
+        emit_detail(
+            "Effective wavelengths of the SPHEREx bins are written to FITS catalogues "
+            f"only; for {output_format} use df.attrs['{EFFECTIVE_WAVELENGTH_KEY}']"
+        )
 
     suffix_by_format = {
         "ascii.ecsv": ".ecsv",
