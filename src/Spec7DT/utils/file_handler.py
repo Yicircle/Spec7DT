@@ -243,6 +243,18 @@ class GalaxyImageSet:
             return
         if correlation is not None:
             self.set_noise_correlation(galaxy_name, observatory, band, correlation)
+            from ..noise.provenance import (
+                record_rho_source,
+                rho_origin_label,
+                update_rho_processing,
+            )
+
+            header = self._header.get(galaxy_name, {}).get(observatory, {}).get(band)
+            # Spec7DT outputs already carry RHOSRC; products get 'NOISECOR'.
+            record_rho_source(
+                header, "NOISECOR", provenance=rho_origin_label(correlation.source), replace=False
+            )
+            update_rho_processing(header, correlation)
 
     def add_array(
         self,

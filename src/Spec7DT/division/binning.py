@@ -44,9 +44,12 @@ def store_noise_correlation(image_set, header, galaxy_name, observatory, band, c
     Cards are written when the noise is correlated or the header already had
     cards; a white band without cards keeps its header unchanged.
     """
+    from ..noise.provenance import update_rho_processing
+
     setter = getattr(image_set, "set_noise_correlation", None)
     if callable(setter):
         setter(galaxy_name, observatory, band, correlation)
+    update_rho_processing(header, correlation)
     if correlation.is_white and not noise_correlation_keys(header):
         return header
     from ..psf.products import sampling_from_header

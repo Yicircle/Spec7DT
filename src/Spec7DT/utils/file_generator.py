@@ -16,6 +16,7 @@ from ..handlers.catalog_adapters import get_catalog_columns
 from ..noise.calibration import calibration_floor, normalize_observatory
 from ..noise.config import ErrorModelConfig
 from ..noise.correlation import NoiseCorrelation, region_variance
+from ..noise.provenance import rho_source_from_header
 from .reporting import emit_alert
 from .spherex_cube import parse_syscorr, syscorr_problems
 
@@ -351,7 +352,8 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
     Returns a JSON-serialisable dict with ``observatory``, ``band``,
     ``f_sys_plane`` (independent between bands), ``f_sys_group`` (common to all
     bands of ``group``), ``group``, ``detector``, ``rho`` (nested list),
-    ``rho_total`` and ``fraction_source``.
+    ``rho_total``, ``rho_source``/``rho_reason`` (the band's RHOSRC/RHOWHY cards)
+    and ``fraction_source``.
     """
     config = ErrorModelConfig.from_value(config)
     header = _image_tree_value(image_set, "header", galaxy, observatory, band)
@@ -385,6 +387,8 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
         "detector": detector,
         "rho": noise_correlation.rho.tolist(),
         "rho_total": float(noise_correlation.total()),
+        # RHOSRC/RHOWHY cards (Spec7DT.noise.provenance); None when not recorded.
+        **rho_source_from_header(header),
         "fraction_source": str(source),
         **zero_point,
     }
@@ -620,6 +624,8 @@ def _error_model_hdus(error_model, galaxies, filter_columns):
                 "rho_total": float(band_model.get("rho_total", rho.sum())),
                 "NCORRF3": float(NoiseCorrelation(rho).block_factor(3)),
                 "fraction_source": str(band_model.get("fraction_source", "")),
+                "rho_source": str(band_model.get("rho_source") or ""),
+                "rho_reason": str(band_model.get("rho_reason") or ""),
                 "rho": json.dumps(rho.tolist()),
                 # Zero point used for the unit conversion ("" / NaN when none).
                 "zp_key": str(band_model.get("zp_key") or ""),
@@ -696,6 +702,7 @@ def read_catalog_error_model(path):
                     "rho": json.loads(str(row["rho"])),
                     "rho_total": float(row["rho_total"]),
                     "fraction_source": str(row["fraction_source"]),
+                    **_rho_source_from_row(row, table.colnames),
                     **_zero_point_from_row(row, table.colnames),
                 }
             galaxies[str(hdu.header["EMGAL"])] = {
@@ -705,6 +712,15 @@ def read_catalog_error_model(path):
     if not galaxies:
         return None
     return ErrorModelMetadata(flags, galaxies=galaxies)
+
+
+def _rho_source_from_row(row, colnames):
+    """rho_source/rho_reason of an ERRMODEL row (columns absent before 0.17.1)."""
+    values = {}
+    for name in ("rho_source", "rho_reason"):
+        value = str(row[name]).strip() if name in colnames else ""
+        values[name] = value or None
+    return values
 
 
 def _galaxy_error_model(error_model, galaxy):

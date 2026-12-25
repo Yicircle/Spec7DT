@@ -921,12 +921,23 @@ class SpherexMosaicImporter:
                     ),
                 )
                 if homogenized:
+                    plane_correlation = plane_state["noise_correlation"]
                     image_set.set_noise_correlation(
                         resolved_galaxy,
                         "SPHEREx",
                         channel["band"],
-                        plane_state["noise_correlation"],
+                        plane_correlation,
                     )
+                    from ..noise.provenance import record_rho_source
+
+                    plane_header = image_set.header[resolved_galaxy]["SPHEREx"][channel["band"]]
+                    if plane_correlation.source == "white":
+                        # _plane_noise_correlation fell back after an alert.
+                        record_rho_source(plane_header, "WHITE", reason="unusable-plane")
+                    else:
+                        record_rho_source(
+                            plane_header, "SPHEREX-CUBE", provenance=plane_correlation.source
+                        )
         if homogenized:
             image_set._spherex_dropped_planes = {resolved_galaxy: dropped}
             if dropped:

@@ -144,8 +144,13 @@ class ImageProcessingPipeline:
         reporter=None,
         checkpoint_manager=None,
         completed_step_ids=None,
+        preflight=None,
     ):
-        """파이프라인 실행"""
+        """파이프라인 실행
+
+        ``preflight(step_ids)`` (optional) runs once before the first step, inside the
+        reporter context, with the ids of the steps that will run.
+        """
         output_config = PipelineOutputConfig.from_value(output_config)
         if checkpoint_manager is not None and any(
             value is not None
@@ -188,6 +193,8 @@ class ImageProcessingPipeline:
 
         with reporter_context(reporter), pipeline_warning_context(reporter):
             try:
+                if preflight is not None:
+                    preflight(tuple(step["id"] for step in remaining_steps))
                 for step_index, step in enumerate(self.pipeline_steps, start=1):
                     if step["id"] in completed_step_ids:
                         continue
@@ -446,6 +453,7 @@ from ..manipulation.sky_interpolate import interpolate_sky
 from ..division.binning import Bin
 from ..division.cutout import CutRegion
 from ..noise.config import ErrorModelConfig
+from ..noise.provenance import audit_noise_correlation_supply
 
 from .file_generator import ERROR_MODEL_KEY, inputGenerator
 
@@ -938,12 +946,22 @@ def execute_pipeline(
             checkpoint_dir=output_config.checkpoint_dir,
         )
     
+    def noise_correlation_preflight(step_ids):
+        # Records RHOSRC for every band and alerts on bands left white (P1).
+        audit_noise_correlation_supply(
+            pipeline1.galaxy_image_set,
+            error_model_config,
+            background_planned="background" in step_ids,
+            estimate_planned="estimate_error" in step_ids,
+        )
+
     galaxy_image_set = pipeline1.execute(
         plot_step=plot_step,
         verbose=verbose,
         output_config=output_config,
         checkpoint_manager=checkpoint_manager,
         completed_step_ids=completed_step_ids,
+        preflight=noise_correlation_preflight,
     )
     
     input_df = inputGenerator.dataframe_generator(

@@ -10,15 +10,19 @@ from .correlation import (
     region_variance,
     resample_jacobian,
 )
+from .provenance import RHO_SOURCES, audit_noise_correlation_supply, record_rho_source
 
 __all__ = [
     "DEFAULT_CALIBRATION_FLOOR",
     "ErrorModelConfig",
     "NoiseCorrelation",
+    "RHO_SOURCES",
+    "audit_noise_correlation_supply",
     "calibration_floor",
     "empty_aperture_check",
     "estimate_noise_correlation",
     "measure_sky_noise_correlation",
+    "record_rho_source",
     "region_variance",
     "resample_jacobian",
 ]

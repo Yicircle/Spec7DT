@@ -39,7 +39,7 @@ with the exact Spec7DT version that wrote them.
   propagated.
 - Noise correlation:
   - A sky-measured rho with a non-finite sum or a sum ≤ 0.1 is rejected
-    (alert; white noise).
+    (alert; white noise; `RHOSRC = 'WHITE'`, `RHOWHY = 'rejected: …'`).
   - A bin block factor ≤ 0 is replaced by 1 (alert, `NCORRAP = 1`,
     `NCORRBAD`); 0.17.0 raised an error.
   - A non-positive correlated total variance falls back to the white sum
@@ -60,6 +60,18 @@ with the exact Spec7DT version that wrote them.
   re-estimated instead of carrying only the calibration floor.
 
 ### Added
+- Provenance of the noise correlation (`Spec7DT.noise.provenance`):
+  - `RHOSRC` records the origin of each band's rho: `NOISECOR`, `SKY-L<n>`,
+    `WHITE`, `SPHEREX-CUBE` or `USER` (`NOISECOR-ERR`, `ACF-FILE` and
+    `NCORR-FIT` are reserved for 0.18).
+  - `RHOPROV` holds the provider label, `RHOWHY` the reason for `WHITE`, and
+    `RHOPROC` the operations applied (e.g. `conv,resample,bin3`).
+  - The catalogue error model and the `<GAL>_ERRMODEL` table gain
+    `rho_source` and `rho_reason`.
+- Start-of-run check in `execute_pipeline`: bands that get no rho and will not
+  be measured are marked `RHOSRC = 'WHITE'` (`no-source`). One alert per
+  galaxy lists those of `ErrorModelConfig.measure_correlation` observatories
+  (7DT by default); 0.17.0 left them white without a warning.
 - Catalogue metadata: `df.attrs['spec7dt_extinction']`, which
   `concat_catalogs` merges.
 - `SafePSFConfig.analytic_fallback` (`'alert'` default, `'error'`, `'allow'`).

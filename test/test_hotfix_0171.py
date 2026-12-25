@@ -534,6 +534,46 @@ class MeasuredCorrelationGuardTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertFalse(image_set.has_noise_correlation("NGC1", "7DT", "m650"))
         self.assertTrue(any("rejected" in m for m in _runtime_messages(caught)))
+        header = image_set.header["NGC1"]["7DT"]["m650"]
+        self.assertEqual(header["RHOSRC"], "WHITE")
+        self.assertTrue(header["RHOWHY"].startswith("rejected: sum="))
+
+    def test_successful_measurement_records_sky_lag(self):
+        from Spec7DT.noise import NoiseCorrelation
+        from Spec7DT.reduction import background
+
+        rho = np.zeros((7, 7))
+        rho[3, 3], rho[3, 2], rho[3, 4] = 1.0, 0.3, 0.3
+        image_set = _image_set("7DT", "m650")
+        with mock.patch("Spec7DT.noise.correlation.measure_sky_noise_correlation",
+                        return_value=(NoiseCorrelation(rho, "SKY"), {"tiles": 8, "max_lag": 3})):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                background._measure_native_correlation(
+                    image_set, lambda: image_set.data["NGC1"]["7DT"]["m650"],
+                    image_set.header["NGC1"]["7DT"]["m650"], "NGC1", "7DT", "m650",
+                    np.zeros((20, 20), bool), None,
+                )
+        header = image_set.header["NGC1"]["7DT"]["m650"]
+        self.assertEqual(header["RHOSRC"], "SKY-L3")
+        self.assertNotIn("RHOWHY", header)
+
+    def test_failed_measurement_records_reason(self):
+        from Spec7DT.reduction import background
+
+        image_set = _image_set("7DT", "m650")
+        with mock.patch("Spec7DT.noise.correlation.measure_sky_noise_correlation",
+                        side_effect=ValueError("too few sky tiles")):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                background._measure_native_correlation(
+                    image_set, lambda: image_set.data["NGC1"]["7DT"]["m650"],
+                    image_set.header["NGC1"]["7DT"]["m650"], "NGC1", "7DT", "m650",
+                    np.zeros((20, 20), bool), None,
+                )
+        header = image_set.header["NGC1"]["7DT"]["m650"]
+        self.assertEqual((header["RHOSRC"], header["RHOWHY"]),
+                         ("WHITE", "measure-failed: too few sky tiles"))
 
 
 class ExtinctionAttrsTests(unittest.TestCase):
@@ -654,6 +694,196 @@ class ProductV12RegressionTests(unittest.TestCase):
         np.testing.assert_allclose(correlation.rho, rho)
         loaded = image_set.header["NGC1"]["7DT"]["m500"]
         self.assertEqual((loaded["ZP_TOT"], loaded["EGAIN"]), (23.96, 273.0))
+
+
+class RhoProvenanceTests(unittest.TestCase):
+    """RHOSRC terminology (decision 6(c), spec7dt_v0171_decisions_2.md B)."""
+
+    def _audit(self, image_set, **kwargs):
+        from Spec7DT.noise.provenance import audit_noise_correlation_supply
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            summary = audit_noise_correlation_supply(image_set, None, **kwargs)
+        return summary, _runtime_messages(caught)
+
+    def _two_band_set(self):
+        image_set = _image_set("7DT", "m650")
+        image_set.add_array(
+            np.ones((20, 20), np.float32), _wcs_header((20, 20)), galaxy_name="NGC1",
+            observatory="SDSS", band="g", error=np.full((20, 20), 0.1, np.float32),
+            ensure_filter=False,
+        )
+        return image_set
+
+    def test_record_validates_terms_and_clears_stale_cards(self):
+        from Spec7DT.noise.provenance import record_rho_source, rho_processing
+
+        header = fits.Header()
+        record_rho_source(header, "WHITE", reason="no-source")
+        record_rho_source(header, "SKY-L20")
+        self.assertEqual(header["RHOSRC"], "SKY-L20")
+        self.assertNotIn("RHOWHY", header)
+        record_rho_source(header, "NOISECOR", replace=False)
+        self.assertEqual(header["RHOSRC"], "SKY-L20")
+        with self.assertRaises(ValueError):
+            record_rho_source(header, "white-assumed")
+        self.assertEqual(rho_processing("PHANGS-7DT pipeline-ACF|conv|resample|bin3"),
+                         "conv,resample,bin3")
+
+    def test_audit_marks_white_bands_and_alerts_only_where_rho_is_expected(self):
+        image_set = self._two_band_set()
+        summary, messages = self._audit(image_set)
+        self.assertEqual(summary["NGC1"], {"7DT/m650": "WHITE", "SDSS/g": "WHITE"})
+        for observatory, band in (("7DT", "m650"), ("SDSS", "g")):
+            header = image_set.header["NGC1"][observatory][band]
+            self.assertEqual((header["RHOSRC"], header["RHOWHY"]), ("WHITE", "no-source"))
+        alerts = [m for m in messages if "no noise correlation (rho)" in m]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("7DT/m650", alerts[0])
+        self.assertNotIn("SDSS/g", alerts[0])
+        # Idempotent: a second audit (resume) changes nothing and stays quiet.
+        _, again = self._audit(image_set)
+        self.assertEqual(image_set.header["NGC1"]["7DT"]["m650"]["RHOSRC"], "WHITE")
+
+    def test_audit_leaves_planned_measurement_and_marks_user_rho(self):
+        from Spec7DT.noise import NoiseCorrelation
+
+        image_set = self._two_band_set()
+        rho = np.zeros((3, 3))
+        rho[1, 1], rho[1, 0], rho[1, 2] = 1.0, 0.2, 0.2
+        image_set.set_noise_correlation("NGC1", "SDSS", "g", NoiseCorrelation(rho, "my-acf"))
+        summary, messages = self._audit(image_set, background_planned=True)
+        self.assertIsNone(summary["NGC1"]["7DT/m650"])
+        self.assertNotIn("RHOSRC", image_set.header["NGC1"]["7DT"]["m650"])
+        self.assertEqual(summary["NGC1"]["SDSS/g"], "USER")
+        self.assertEqual(image_set.header["NGC1"]["SDSS"]["g"]["RHOPROV"], "my-acf")
+        self.assertFalse(any("no noise correlation (rho)" in m for m in messages))
+
+    def test_processing_chain_follows_stored_rho(self):
+        from Spec7DT.division.binning import store_noise_correlation
+        from Spec7DT.noise import NoiseCorrelation
+
+        image_set = _image_set("7DT", "m650")
+        header = image_set.header["NGC1"]["7DT"]["m650"]
+        rho = np.zeros((3, 3))
+        rho[1, 1], rho[1, 0], rho[1, 2] = 1.0, 0.2, 0.2
+        correlation = NoiseCorrelation(rho, "PHANGS-7DT pipeline-ACF")
+        store_noise_correlation(image_set, header, "NGC1", "7DT", "m650", correlation.bin(3))
+        self.assertEqual(header["RHOPROC"], "bin3")
+
+    def test_noisecor_product_and_catalogue_record_source(self):
+        from Spec7DT.utils.file_generator import band_error_model
+
+        header = _wcs_header((12, 12))
+        header.update({"BUNIT": "ADU", "FILTER": "m500"})
+        rho = np.zeros((5, 5))
+        rho[2, 2], rho[2, 1], rho[2, 3] = 1.0, 0.3, 0.3
+        cor_header = fits.Header()
+        cor_header["NCSRC"] = "PHANGS-7DT pipeline-ACF"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "NGC1-7DT-m500.fits"
+            _write(path, [fits.PrimaryHDU(np.ones((12, 12), np.float32), header),
+                          fits.ImageHDU(rho, cor_header, name="NOISECOR")])
+            _write(Path(tmpdir) / "NGC1-7DT-m500_err.fits",
+                   [fits.PrimaryHDU(np.full((12, 12), 0.1, np.float32))])
+            image_set = GalaxyImageSet(auto_ensure_filters=False)
+            image_set.add_image(path)
+        loaded = image_set.header["NGC1"]["7DT"]["m500"]
+        self.assertEqual((loaded["RHOSRC"], loaded["RHOPROV"]),
+                         ("NOISECOR", "PHANGS-7DT pipeline-ACF"))
+        self.assertNotIn("RHOPROC", loaded)
+        model = band_error_model(image_set, "NGC1", "7DT", "m500")
+        self.assertEqual((model["rho_source"], model["rho_reason"]), ("NOISECOR", None))
+
+    def test_spec7dt_output_keeps_its_rhosrc(self):
+        header = _wcs_header((12, 12))
+        header["RHOSRC"] = "SKY-L3"
+        rho = np.zeros((3, 3))
+        rho[1, 1], rho[1, 0], rho[1, 2] = 1.0, 0.2, 0.2
+        cor_header = fits.Header()
+        cor_header["NCSRC"] = "SKY|conv"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "NGC1-7DT-m500.fits"
+            _write(path, [fits.PrimaryHDU(np.ones((12, 12), np.float32), header),
+                          fits.ImageHDU(rho, cor_header, name="NOISECOR")])
+            image_set = GalaxyImageSet(auto_ensure_filters=False)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                image_set.add_image(path)
+        loaded = image_set.header["NGC1"]["7DT"]["m500"]
+        self.assertEqual((loaded["RHOSRC"], loaded["RHOPROC"]), ("SKY-L3", "conv"))
+
+    def test_errmodel_table_round_trip(self):
+        from Spec7DT.utils.file_generator import _error_model_hdus, read_catalog_error_model
+
+        def band(source, reason):
+            return {"observatory": "7DT", "band": "m650", "f_sys_plane": 0.0,
+                    "f_sys_group": 0.02, "group": "7DT", "detector": None,
+                    "rho": [[1.0]], "rho_total": 1.0, "fraction_source": "default",
+                    "rho_source": source, "rho_reason": reason}
+
+        model = {"version": 1, "systematic_errors": True, "correlated_totals": True,
+                 "galaxies": {"G1": {"shape": [2, 2], "bands": {
+                     "7DT.m650": band("WHITE", "no-source"), "7DT.m675": band(None, None)}}}}
+        columns = {"G1": [("7DT", "m650", "7DT.m650", "7DT.m650_err"),
+                          ("7DT", "m675", "7DT.m675", "7DT.m675_err")]}
+        hdus = _error_model_hdus(model, ["G1"], columns)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "cat.fits"
+            fits.HDUList([fits.PrimaryHDU(), *hdus]).writeto(path)
+            restored = read_catalog_error_model(path)
+            # A 0.17.0 table has no rho_source/rho_reason columns.
+            with fits.open(path) as hdul:
+                table = hdul[1].data
+                cols = [c for c in hdul[1].columns if c.name not in ("rho_source", "rho_reason")]
+                old = fits.BinTableHDU.from_columns(cols, header=hdul[1].header)
+            old_path = Path(tmpdir) / "old.fits"
+            fits.HDUList([fits.PrimaryHDU(), old]).writeto(old_path)
+            legacy = read_catalog_error_model(old_path)
+        bands = restored["galaxies"]["G1"]["bands"]
+        self.assertEqual((bands["7DT.m650"]["rho_source"], bands["7DT.m650"]["rho_reason"]),
+                         ("WHITE", "no-source"))
+        self.assertIsNone(bands["7DT.m675"]["rho_source"])
+        self.assertIsNone(legacy["galaxies"]["G1"]["bands"]["7DT.m650"]["rho_source"])
+
+    def test_pipeline_runs_the_audit_and_catalogue_keeps_source(self):
+        from Spec7DT.utils.file_generator import ERROR_MODEL_KEY
+        from Spec7DT.utils.pipeline import execute_pipeline
+
+        processes = {name: False for name in (
+            "background", "psf", "psfconv", "register", "trim", "unit",
+            "dered", "mask", "skyinter", "bin", "cutout",
+        )}
+        image_set = _image_set("7DT", "m650")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = execute_pipeline(
+                image_set, cat_type="ppxf", processes=processes,
+                metadata_config=GalaxyMetadataConfig(use_remote=False),
+                output_config={"progress": False, "show_alerts": False, "live_alerts": False},
+            )
+        band = result.attrs[ERROR_MODEL_KEY]["galaxies"]["NGC1"]["bands"]
+        (model,) = band.values()
+        self.assertEqual((model["rho_source"], model["rho_reason"]), ("WHITE", "no-source"))
+
+
+REAL_PSFCOMMON = Path(__file__).resolve().parent / "NGC3627" / "NGC3627-DR1-SPHEREx-MOSAIC-PSFCOMMON.fits"
+
+
+@unittest.skipUnless(REAL_PSFCOMMON.is_file(), "real NGC 3627 PSFCOMMON cube is not available")
+class SpherexRhoSourceTests(unittest.TestCase):
+    def test_cube_planes_record_spherex_cube(self):
+        from Spec7DT.utils.spherex_cube import SpherexMosaicImporter
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            image_set = SpherexMosaicImporter().load(REAL_PSFCOMMON, channels=[0, 50])
+        headers = image_set.header["NGC3627"]["SPHEREx"]
+        self.assertEqual(len(headers), 2)
+        for header in headers.values():
+            self.assertEqual(header["RHOSRC"], "SPHEREX-CUBE")
+            self.assertTrue(header["RHOPROV"].startswith("SPHEREx NOISE_CORR plane"))
 
 
 if __name__ == "__main__":

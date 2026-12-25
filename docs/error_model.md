@@ -175,17 +175,19 @@ The model travels with the catalogue:
   `{"version": 1, "systematic_errors", "correlated_totals", "galaxies": {g:
   {"shape": [ny, nx], "bands": {<flux column>: {"error_column", "observatory",
   "band", "f_sys_plane", "f_sys_group", "group", "detector", "rho", "rho_total",
-  "fraction_source", "zp_key", "zp_used", "ezp_key", "ezp_used"}}}}}`. The
-  `zp_*` fields name the zero point of the unit conversion (`None` for bands
-  without one). The mapping is shared between copies of the
+  "rho_source", "rho_reason", "fraction_source", "zp_key", "zp_used", "ezp_key",
+  "ezp_used"}}}}}`. The `zp_*` fields name the zero point of the unit conversion
+  (`None` for bands without one). `rho_source`/`rho_reason` are the band's
+  `RHOSRC`/`RHOWHY` cards (see "Provenance of ρ" below). The mapping is shared between copies of the
   DataFrame, so treat it as read-only. Row id `<galaxy>_<flat index>` locates
   the pixel on the final image grid.
 * FITS catalogues (`write_catalog`) get one `<GAL>_ERRMODEL` table per galaxy.
   Its columns are `flux_column`, `error_column`, `observatory`, `band`,
   `group`, `detector` (−1 if none), `f_sys_plane`, `f_sys_group`, `f_sys`,
-  `rho_total`, `NCORRF3`, `fraction_source`, `rho` (JSON), `zp_key`,
-  `zp_used`, `ezp_key` and `ezp_used` (`""`/NaN when none; absent in
-  catalogues written before ZP_TOT support). Its header holds
+  `rho_total`, `NCORRF3`, `fraction_source`, `rho_source`, `rho_reason`, `rho`
+  (JSON), `zp_key`, `zp_used`, `ezp_key` and `ezp_used` (`""`/NaN when none;
+  the zero-point columns are absent in catalogues written before ZP_TOT support,
+  the `rho_*` columns before 0.17.1). Its header holds
   `EMGAL`, `EMVER`, `EMNY`, `EMNX`, `EMSYSERR` and `EMCORTOT`. Every existing HDU
   and column is unchanged, so readers of older catalogues keep working. ASCII
   drilling sidecars carry the same model under `error_model`.
@@ -284,8 +286,9 @@ when the band has no correlation of its own (no stored ρ, no `NCORR*` cards):
 
 The result is stored like any other ρ, written as `NCORRF2..16`/`NCORRTOT`
 with `RHOSRC = 'SKY-L3'`, and propagated through convolution, registration,
-binning, checkpoints and totals. If no tile has enough sky, an alert is raised
-and the band stays white. Bands with a provided error map and no background
+binning, checkpoints and totals. If no tile has enough sky, or the measured
+sum(ρ) is not finite or ≤ 0.1, an alert is raised and the band stays white
+(`RHOSRC = 'WHITE'`, `RHOWHY = 'measure-failed: …'` or `'rejected: sum=…'`). Bands with a provided error map and no background
 step are not measured; store ρ yourself in that case:
 
 ```python
@@ -322,3 +325,28 @@ HDU (checkpoint science images) restore their ρ when loaded with
 `ImageQuery.queryImages`/`queryAllImages`. Bands with `NCORR*` header cards
 but no stored ρ fall back to white noise with a warning; at registration they
 get the white-noise error factor (a lower bound) and lose their stale cards.
+
+## Provenance of ρ (0.17.1)
+
+Every band records where its ρ comes from in its header, and the catalogue error
+model keeps the same values (`rho_source`, `rho_reason`):
+
+| `RHOSRC` | origin |
+|---|---|
+| `NOISECOR` | `NOISECOR` HDU of the flux file (provider label in `RHOPROV`, e.g. `NCSRC`) |
+| `NOISECOR-ERR` | `NOISECOR` HDU of the `_err` file (0.18) |
+| `ACF-FILE` | external ρ file given to the loader (0.18) |
+| `NCORR-FIT` | ρ fitted to NCORRn header cards (0.18) |
+| `SKY-L<n>` | measured on sky, largest lag `n` |
+| `WHITE` | white noise assumed; reason in `RHOWHY` (`no-source`, `measure-failed: …`, `rejected: sum=…`, `unusable-plane`) |
+| `SPHEREX-CUBE` | `NOISE_CORR` plane of a SPHEREx cube |
+| `USER` | given with `set_noise_correlation()` |
+
+`RHOPROC` lists the operations applied since the origin (e.g. `conv,resample,bin3`).
+Before the first step, `execute_pipeline` checks every band: bands that get no ρ
+and will not be measured are marked `WHITE`/`no-source`, and one alert per galaxy
+lists those of observatories in `ErrorModelConfig.measure_correlation` (7DT by
+default), with the fixes. Existing `RHOSRC` cards are never replaced, so resumed
+runs and re-loaded Spec7DT outputs keep theirs. Bands described only by NCORRF
+cards of older Spec7DT outputs (no stored ρ) keep the 0.16 behaviour and get no
+`RHOSRC`.

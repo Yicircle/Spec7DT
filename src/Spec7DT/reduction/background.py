@@ -958,6 +958,19 @@ def _poisson_error(
 MIN_MEASURED_CORRELATION_SUM = 0.1
 
 
+def _record_white_correlation(image_set, header, galaxy_name, observatory, band, reason):
+    """RHOSRC='WHITE' with ``reason`` on a copy of the band header (no-op without one)."""
+    if header is None:
+        return
+    from ..noise.provenance import record_rho_source
+
+    updated = header.copy()
+    record_rho_source(updated, "WHITE", reason=reason)
+    updater = getattr(image_set, "update_header", None)
+    if callable(updater):
+        updater(updated, galaxy_name, observatory, band)
+
+
 def _measure_native_correlation(
     image_set,
     signal,
@@ -984,6 +997,7 @@ def _measure_native_correlation(
         stored_noise_correlation,
     )
     from ..noise.correlation import measure_sky_noise_correlation
+    from ..noise.provenance import record_rho_source
 
     target = f"{galaxy_name}/{observatory}/{band}"
     current = _current_header(image_set, header, galaxy_name, observatory, band)
@@ -1001,6 +1015,9 @@ def _measure_native_correlation(
             "so aperture and binned errors of this band may be too small",
             context=target,
         )
+        _record_white_correlation(
+            image_set, current, galaxy_name, observatory, band, f"measure-failed: {exc}"
+        )
         return None
     total = correlation.total()
     if not np.isfinite(total) or total <= MIN_MEASURED_CORRELATION_SUM:
@@ -1014,6 +1031,9 @@ def _measure_native_correlation(
             context=target,
             dedupe_key=f"noise.measured_rejected.{target}",
         )
+        _record_white_correlation(
+            image_set, current, galaxy_name, observatory, band, f"rejected: sum={total:.3g}"
+        )
         return None
     updated = current.copy() if current is not None else None
     if updated is None:
@@ -1025,10 +1045,7 @@ def _measure_native_correlation(
         store_noise_correlation(
             image_set, updated, galaxy_name, observatory, band, correlation
         )
-        updated["RHOSRC"] = (
-            f"SKY-L{info['max_lag']}",
-            "Native noise correlation measured on sky",
-        )
+        record_rho_source(updated, f"SKY-L{int(info['max_lag'])}")
         updater = getattr(image_set, "update_header", None)
         if callable(updater):
             updater(updated, galaxy_name, observatory, band)
