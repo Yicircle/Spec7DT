@@ -176,7 +176,8 @@ def audit_noise_correlation_supply(
                 f"no noise correlation (rho) for {len(expected_white)} band(s): "
                 f"{', '.join(expected_white)}. White noise is assumed (RHOSRC='WHITE'), so "
                 "aperture, binned and total errors of these bands are too small. Fixes: keep the "
-                "NOISECOR HDU of the flux file (also in cutouts), enable "
+                "NOISECOR HDU of the flux file (also in cutouts), give an ACF file with "
+                "queryAllImages(..., noise_correlation_files=...), enable "
                 "processes['background'] to measure it on sky, or give it with "
                 "image_set.set_noise_correlation(...)",
                 context=str(galaxy),

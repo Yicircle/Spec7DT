@@ -16,6 +16,13 @@ where ``N`` is the number of combined frames, taken in this order from
 
 where ``c = 2/pi`` for a median combine, ``1`` for a mean/average/weighted
 combine, and ``g_eff = EGAIN`` for a summed combine.
+
+EGAIN is taken as the coadd's effective gain as it is (no frame scaling) when
+the header says so (0.18): a positive ``GAINEFF`` card is used directly, and
+``GAINTYPE = 'EFFECTIVE'``, ``EGAINEFF = T`` or an EGAIN comment containing
+"effective" (PHANGS-7DT: "Effective EGAIN for coadded image") mark EGAIN as
+effective. A ``GAIN`` card that disagrees with such an EGAIN gives a warning
+and EGAIN is kept. ``error_model_config.effective_gain`` overrides all of these.
 """
 
 from __future__ import annotations
@@ -117,6 +124,41 @@ def frame_count(header, exptime, override=None):
     return exptime / t_frame, t_frame, "rule", warning
 
 
+def _truthy(value):
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    return str(value).strip().upper() in {"T", "TRUE", "Y", "YES", "1"}
+
+
+def effective_gain_marker(header):
+    """Why the header's EGAIN is already the coadd's effective gain, or ``None``."""
+    if header is None:
+        return None
+    if str(header.get("GAINTYPE", "") or "").strip().upper() == "EFFECTIVE":
+        return "GAINTYPE='EFFECTIVE'"
+    if "EGAINEFF" in header and _truthy(header.get("EGAINEFF")):
+        return "EGAINEFF=T"
+    comments = getattr(header, "comments", None)
+    if comments is not None and "EGAIN" in header:
+        try:
+            comment = str(comments["EGAIN"] or "")
+        except (KeyError, IndexError):
+            comment = ""
+        if "effective" in comment.casefold():
+            return "EGAIN comment"
+    return None
+
+
+def _check_gain_card(header, egain, target):
+    """Warn when a GAIN card disagrees with the effective EGAIN (EGAIN is kept)."""
+    gain = _positive(header.get("GAIN"))
+    if gain is None or abs(gain - egain) <= 0.01 * egain:
+        return None
+    note = f"GAIN={gain:g} differs from the effective EGAIN={egain:g}; EGAIN is used"
+    warnings.warn(f"{target}: {note}.", RuntimeWarning, stacklevel=3)
+    return note
+
+
 def effective_gain(header, observatory, config=None, band=None):
     """Return ``(g_eff, n_frames, t_frame, notes)`` for one co-added image.
 
@@ -148,10 +190,24 @@ def effective_gain(header, observatory, config=None, band=None):
         notes.append("effective gain from error_model_config.effective_gain")
         return override, n_frames, t_frame, tuple(notes)
 
+    gaineff = _positive(header.get("GAINEFF"))
+    if gaineff is not None:
+        notes.append("effective gain from header GAINEFF")
+        return gaineff, n_frames, t_frame, tuple(notes)
+
     egain = _positive(header.get("EGAIN"))
     if egain is None:
         notes.append("no positive EGAIN in header")
         return None, n_frames, t_frame, tuple(notes)
+
+    target = observatory if band is None else f"{observatory}/{band}"
+    marker = effective_gain_marker(header)
+    if marker is not None:
+        notes.append(f"EGAIN is the effective gain of the coadd ({marker})")
+        mismatch = _check_gain_card(header, egain, target)
+        if mismatch is not None:
+            notes.append(mismatch)
+        return egain, n_frames, t_frame, tuple(notes)
 
     combine = str(header.get("COMBINET", "") or "").strip().upper()
     if combine == "SUM":
@@ -170,7 +226,6 @@ def effective_gain(header, observatory, config=None, band=None):
             "assuming a median combine (2/pi efficiency)"
         )
         notes.append(note)
-        target = observatory if band is None else f"{observatory}/{band}"
         warnings.warn(
             f"{target}: {note}, g_eff = (2/pi) x N x EGAIN. If EGAIN is already the "
             "effective gain of the coadd (e.g. PHANGS-7DT products), set "
@@ -180,6 +235,20 @@ def effective_gain(header, observatory, config=None, band=None):
             stacklevel=2,
         )
     return efficiency * n_frames * egain, n_frames, t_frame, tuple(notes)
+
+
+def _gain_source(header, observatory, config, band=None):
+    """Short label for the origin of the effective gain (header card GAINSRC)."""
+    if _lookup(config.effective_gain, observatory, band) is not None:
+        return "config"
+    if _positive(header.get("GAINEFF")) is not None:
+        return "GAINEFF"
+    marker = effective_gain_marker(header)
+    if marker is not None:
+        return marker
+    if str(header.get("COMBINET", "") or "").strip().upper() == "SUM":
+        return "EGAIN (COMBINET=SUM)"
+    return "EGAIN x frames"
 
 
 def poisson_variance(signal, g_eff, invalid=None):
@@ -220,6 +289,7 @@ def add_poisson_term(error, signal, header, observatory, config=None, invalid=No
     cards = {
         "ERRPOIS": (True, "Source Poisson term in error map"),
         "GAINEFF": (float(g_eff), "[e-/ADU] Effective gain of the coadd"),
+        "GAINSRC": (_gain_source(header, observatory, config, band), "Origin of GAINEFF"),
     }
     if n_frames is not None:
         value = int(round(n_frames)) if _is_multiple(n_frames, 1.0) else round(float(n_frames), 4)
@@ -233,6 +303,7 @@ def add_poisson_term(error, signal, header, observatory, config=None, invalid=No
 __all__ = [
     "add_poisson_term",
     "effective_gain",
+    "effective_gain_marker",
     "frame_count",
     "frame_exposure",
     "header_frame_count",

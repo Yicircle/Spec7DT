@@ -266,33 +266,169 @@ def _sky_tile_mask(tile, invalid, clip, grow, smooth_size=5, pixel_clip=6.0):
     return valid & ~bright
 
 
+DEFAULT_MEASURE_MAX_LAG = 20
+# Pixels per measured lag needed for a usable rho (100 (2L+1)^2 by default).
+_MIN_PIXELS_PER_LAG = 100
+
+
+def _block_mean(values, invalid, factor):
+    """Mean of the valid pixels in ``factor`` x ``factor`` blocks (NaN where none), row-chunked."""
+    ny, nx = values.shape
+    by, bx = ny // factor, nx // factor
+    out = np.full((by, bx), np.nan)
+    rows_per_chunk = max(1, int(8_000_000 // max(1, factor * bx * factor)))
+    for first in range(0, by, rows_per_chunk):
+        last = min(by, first + rows_per_chunk)
+        rows = slice(first * factor, last * factor)
+        chunk = np.asarray(values[rows, : bx * factor], dtype=np.float64)
+        bad = np.asarray(invalid[rows, : bx * factor], dtype=bool) | ~np.isfinite(chunk)
+        shape = (last - first, factor, bx, factor)
+        total = np.where(bad, 0.0, chunk).reshape(shape).sum(axis=(1, 3))
+        count = (~bad).reshape(shape).sum(axis=(1, 3))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[first:last] = np.where(count > 0, total / np.maximum(count, 1), np.nan)
+    return out
+
+
+def galaxy_segment(values, invalid=None, *, center_yx=None, nsigma=2.0, max_axis=1024):
+    """The extended galaxy as a segment of a block-averaged copy of the image.
+
+    The image is averaged in blocks so that its longer side has at most
+    ``max_axis`` blocks. The segment ``nsigma`` above the block median that
+    contains ``center_yx`` (else the largest one) is returned as
+    ``(segment, factor)``: a boolean block map and the block size in pixels.
+    Returns ``(None, factor)`` when nothing is found.
+    """
+    from photutils.segmentation import detect_sources
+
+    values = np.asarray(values)
+    ny, nx = values.shape
+    invalid = (
+        np.zeros(values.shape, dtype=bool) if invalid is None else np.asarray(invalid, dtype=bool)
+    )
+    factor = max(1, int(np.ceil(max(ny, nx) / float(max_axis))))
+    blocks = _block_mean(values, invalid, factor)
+    good = np.isfinite(blocks)
+    if np.count_nonzero(good) < 64:
+        return None, factor
+    median = float(np.median(blocks[good]))
+    scale = 1.4826 * float(np.median(np.abs(blocks[good] - median)))
+    if not (np.isfinite(scale) and scale > 0):
+        return None, factor
+    segments = detect_sources(
+        np.where(good, blocks - median, 0.0),
+        nsigma * scale,
+        npixels=max(50, (64 // factor) ** 2),
+        mask=~good,
+    )
+    if segments is None:
+        return None, factor
+    labels = segments.data
+    label = 0
+    if center_yx is not None:
+        cy = min(max(int(center_yx[0] // factor), 0), labels.shape[0] - 1)
+        cx = min(max(int(center_yx[1] // factor), 0), labels.shape[1] - 1)
+        label = int(labels[cy, cx])
+    if label == 0:
+        label = int(np.argmax(np.bincount(labels.ravel())[1:]) + 1)
+    return labels == label, factor
+
+
+def expand_blocks(blocks, factor, shape):
+    """Block map back to an image of ``shape``; rows and columns beyond the last whole block stay False."""
+    full = np.zeros(shape, dtype=bool)
+    ny, nx = min(shape[0], blocks.shape[0] * factor), min(shape[1], blocks.shape[1] * factor)
+    full[:ny, :nx] = np.repeat(np.repeat(blocks, factor, axis=0), factor, axis=1)[:ny, :nx]
+    return full
+
+
+def _galaxy_mask(values, invalid, *, center_yx=None, nsigma=2.0, max_axis=1024,
+                 grow_fraction=0.5, min_grow=25):
+    """Pixels of the extended galaxy (:func:`galaxy_segment`), dilated.
+
+    The segment is dilated by ``max(min_grow, grow_fraction * radius)``
+    pixels. Returns ``(mask, radius_px)``; an empty mask when nothing is found.
+    """
+    from scipy.ndimage import binary_dilation
+
+    galaxy, factor = galaxy_segment(
+        values, invalid, center_yx=center_yx, nsigma=nsigma, max_axis=max_axis
+    )
+    if galaxy is None:
+        return np.zeros(np.shape(values), dtype=bool), 0.0
+    radius = float(np.sqrt(np.count_nonzero(galaxy) / np.pi))
+    galaxy = binary_dilation(galaxy, iterations=int(max(min_grow / factor, grow_fraction * radius)))
+    return expand_blocks(galaxy, factor, np.shape(values)), radius * factor
+
+
+def _tile_plane(tile, sky):
+    """Least-squares plane through the sky pixels of a tile."""
+    yy, xx = np.indices(tile.shape, dtype=np.float64)
+    design = np.column_stack([np.ones(int(np.count_nonzero(sky))), xx[sky], yy[sky]])
+    coefficients, *_ = np.linalg.lstsq(design, tile[sky], rcond=None)
+    return coefficients[0] + coefficients[1] * xx + coefficients[2] * yy
+
+
+def _lag_sums(x, weight, max_lag):
+    """Sums of ``x_i x_{i+D}`` and of valid pairs for ``|D| <= max_lag`` (FFT, no wrap-around)."""
+    from scipy.fft import irfft2, next_fast_len, rfft2
+
+    ny, nx = x.shape
+    fy, fx = next_fast_len(ny + max_lag + 1), next_fast_len(nx + max_lag + 1)
+    xf = rfft2(x, s=(fy, fx))
+    wf = rfft2(weight, s=(fy, fx))
+    products = irfft2(xf * np.conj(xf), s=(fy, fx))
+    pairs = irfft2(wf * np.conj(wf), s=(fy, fx))
+    rows = np.r_[fy - max_lag: fy, 0: max_lag + 1]
+    cols = np.r_[fx - max_lag: fx, 0: max_lag + 1]
+    return products[np.ix_(rows, cols)], np.rint(pairs[np.ix_(rows, cols)])
+
+
 def measure_sky_noise_correlation(
     data,
     invalid=None,
     *,
-    max_lag=3,
+    max_lag=DEFAULT_MEASURE_MAX_LAG,
     tile=512,
     max_tiles=8,
     clip=4.0,
-    highpass=33,
+    highpass=None,
     grow=5,
     min_sky_fraction=0.5,
+    mask_galaxy=True,
+    center_yx=None,
+    min_tiles=3,
+    min_pixels=None,
     source="measured-sky",
 ):
     """Measure the native pixel correlation of an image from its source-free sky.
 
     ``data`` is the background-subtracted image and ``invalid`` marks coverage
-    gaps. The image is cut into ``tile`` x ``tile`` tiles; the ``max_tiles``
-    tiles with the most usable sky (at least ``min_sky_fraction``) are used, so
-    the galaxy itself is avoided. In each tile sources (5 x 5 mean more than ``clip``
-    sigma above the median, see :func:`_sky_tile_mask`) are masked and the mask is grown by ``grow`` pixels; a masked boxcar mean
-    of ``highpass`` pixels is subtracted to remove residual large-scale structure
-    (the resulting bias of about ``-sum(cov) / highpass**2`` per lag is
-    corrected). Covariances of all tiles are pooled per lag, then normalised at
-    zero lag.
+    gaps.
 
-    Returns ``(NoiseCorrelation, info)``; ``info`` holds the tile count and pixel
-    pairs. Raises ``ValueError`` when no tile has enough sky.
+    - The extended galaxy is masked first (``mask_galaxy``; see
+      :func:`_galaxy_mask`, ``center_yx`` picks its segment).
+    - The image is cut into square tiles of at most ``tile`` pixels, and at
+      most a third of the shorter side, so that there are several. The
+      ``max_tiles`` tiles with the most usable sky (at least
+      ``min_sky_fraction``) are used.
+    - In each tile sources are masked (:func:`_sky_tile_mask`, grown by
+      ``grow`` pixels). A plane fitted to the sky pixels is subtracted, or a
+      masked boxcar mean of ``highpass`` pixels when ``highpass`` is given.
+    - Covariances for lags up to ``max_lag`` are pooled over the tiles (FFT).
+      The bias of the background removal is corrected, then rho is normalised
+      at zero lag.
+
+    Spec7DT 0.18 changed this measurer. 0.17 subtracted a 33-px boxcar, which
+    removed correlated power at the longer lags, and used ``max_lag=3``. On
+    PHANGS-7DT NGC3627 that gave 16x16 block factors 34-63 % low. The 0.18
+    measurer is within -2 to -11 % (median -5 %) of the product NOISECOR.
+
+    Returns ``(NoiseCorrelation, info)``. Raises ``ValueError`` with the reason
+    when there is not enough sky (fewer than ``min_tiles`` tiles, or fewer than
+    ``min_pixels`` sky pixels; default ``100 (2 max_lag + 1)**2``), when the
+    bias correction is unstable, or when the result is unphysical (sum of rho
+    or a block factor not positive).
     """
     from scipy.ndimage import uniform_filter
 
@@ -304,77 +440,178 @@ def measure_sky_noise_correlation(
     invalid = (
         np.zeros(values.shape, dtype=bool) if invalid is None else np.asarray(invalid, dtype=bool)
     )
-    tile = int(max(min(tile, ny, nx), 4 * max_lag + 8))
-    candidates = []
+    size = 2 * max_lag + 1
+    if min_pixels is None:
+        min_pixels = _MIN_PIXELS_PER_LAG * size * size
+    info = {"max_lag": max_lag, "background": "plane" if not highpass else f"boxcar{int(highpass)}"}
+    if mask_galaxy:
+        galaxy, radius = _galaxy_mask(values, invalid, center_yx=center_yx)
+        info["galaxy_mask_fraction"] = float(galaxy.mean())
+        info["galaxy_radius_px"] = radius
+        if galaxy.any():
+            invalid = invalid | galaxy
+    min_tile = 4 * max_lag + 8
+    tile = int(min(int(tile), max(min(ny, nx) // 3, min_tile), ny, nx))
+    info["tile_size"] = tile
+    scored = []
     for y0 in range(0, max(ny - tile, 0) + 1, tile):
         for x0 in range(0, max(nx - tile, 0) + 1, tile):
             window = (slice(y0, y0 + tile), slice(x0, x0 + tile))
             block = invalid[window]
-            covered = 1.0 - float(np.count_nonzero(block)) / block.size
-            if covered >= min_sky_fraction:
-                candidates.append((covered, window))
-    scored = []
-    for covered, window in candidates:
-        tile_data = np.asarray(values[window], dtype=np.float64)
-        sky = _sky_tile_mask(tile_data, invalid[window], clip, grow)
-        fraction = float(np.count_nonzero(sky)) / sky.size
-        if fraction >= min_sky_fraction:
-            scored.append((fraction, window, tile_data, sky))
+            if 1.0 - float(np.count_nonzero(block)) / block.size < min_sky_fraction:
+                continue
+            tile_data = np.asarray(values[window], dtype=np.float64)
+            sky = _sky_tile_mask(tile_data, block, clip, grow)
+            fraction = float(np.count_nonzero(sky)) / sky.size
+            if fraction >= min_sky_fraction:
+                scored.append((fraction, tile_data, sky))
     scored.sort(key=lambda item: -item[0])
     scored = scored[: int(max_tiles)]
+    sky_pixels = float(sum(np.count_nonzero(item[2]) for item in scored))
+    info.update(tiles=len(scored), sky_pixels=sky_pixels)
     if not scored:
         raise ValueError("no tile has enough source-free sky to measure the noise correlation")
+    if len(scored) < int(min_tiles) or sky_pixels < float(min_pixels):
+        raise ValueError(
+            f"not enough source-free sky: {len(scored)} tiles of {tile} px, "
+            f"{sky_pixels:.0f} sky pixels (need {int(min_tiles)} tiles and "
+            f"{float(min_pixels):.0f} pixels for max_lag={max_lag})"
+        )
 
-    size = 2 * max_lag + 1
     numerator = np.zeros((size, size))
     pairs = np.zeros((size, size))
-    inverse_count = 0.0
-    sky_count = 0.0
-    for _, _, tile_data, sky in scored:
+    bias_terms = []
+    width = None
+    for _, tile_data, sky in scored:
         weight = sky.astype(np.float64)
-        x = np.where(sky, tile_data, 0.0)
-        if highpass and highpass > 1:
-            norm = uniform_filter(weight, int(highpass), mode="constant")
-            mean = uniform_filter(x, int(highpass), mode="constant")
+        if highpass:
+            width = int(highpass) | 1
+            norm = uniform_filter(weight, width, mode="constant")
+            mean = uniform_filter(np.where(sky, tile_data, 0.0), width, mode="constant")
             with np.errstate(invalid="ignore", divide="ignore"):
-                local = np.where(norm > 0, mean / norm, 0.0)
-                counts = norm * float(highpass) ** 2
-                inverse_count += float(np.sum(1.0 / counts[sky]))
-            sky_count += float(np.count_nonzero(sky))
+                local = np.where(norm > 0, mean / np.maximum(norm, 1e-12), 0.0)
+            counts = norm * float(width) ** 2
+            bias_terms.append(float(np.mean(1.0 / counts[sky])))
             x = np.where(sky, tile_data - local, 0.0)
         else:
-            x = np.where(sky, tile_data - tile_data[sky].mean(), 0.0)
-        ty, tx = x.shape
-        for dy in range(0, max_lag + 1):
-            for dx in range(-max_lag, max_lag + 1):
-                if dy == 0 and dx < 0:
-                    continue
-                a = (slice(0, ty - dy), slice(max(0, -dx), tx - max(0, dx)))
-                b = (slice(dy, ty), slice(max(0, dx), tx + min(0, dx)))
-                value = float(np.sum(x[a] * x[b]))
-                count = float(np.sum(weight[a] * weight[b]))
-                for iy, ix in ((max_lag + dy, max_lag + dx), (max_lag - dy, max_lag - dx)):
-                    numerator[iy, ix] += value
-                    pairs[iy, ix] += count
-                    if dy == 0 and dx == 0:
-                        break
+            x = np.where(sky, tile_data - _tile_plane(tile_data, sky), 0.0)
+            bias_terms.append(3.0 / float(np.count_nonzero(sky)))
+        products, counts = _lag_sums(x, weight, max_lag)
+        numerator += products
+        pairs += counts
     with np.errstate(invalid="ignore", divide="ignore"):
         covariance = np.where(pairs > 0, numerator / np.maximum(pairs, 1.0), 0.0)
-    if sky_count:
-        # Subtracting a local mean of N valid pixels lowers every short lag by
-        # about S <1/N>, with S the summed covariance; undo it
-        # (S' = S (1 - L**2 <1/N>), L**2 the number of measured lags).
-        k = inverse_count / sky_count
-        if size * size * k < 0.5:
-            covariance = covariance + covariance.sum() / (1.0 - size * size * k) * k
+    # Removing a background fitted to N pixels lowers every short lag by about
+    # S k (S the summed covariance, k ~ 3/N for a plane); for a boxcar of width
+    # w the transfer is g(D) = 2 - (1 - |dx|/w)(1 - |dy|/w).
+    k = float(np.mean(bias_terms))
+    if width is None:
+        transfer = np.ones((size, size))
+    else:
+        d = np.abs(np.arange(-max_lag, max_lag + 1)) / float(width)
+        transfer = 2.0 - np.outer(1.0 - d, 1.0 - d)
+    denominator = 1.0 - k * float(transfer.sum())
+    info["bias_denominator"] = denominator
+    if not denominator > 0.5:
+        raise ValueError(
+            f"background-removal bias correction unstable (1 - k sum(g) = {denominator:.3f}); "
+            "use larger tiles or a smaller max_lag"
+        )
+    covariance = covariance + covariance.sum() / denominator * k * transfer
+    if not covariance[max_lag, max_lag] > 0:
+        raise ValueError("measured sky variance is not positive")
     correlation = NoiseCorrelation.from_map(covariance, source)
-    info = {
-        "tiles": len(scored),
-        "tile_size": tile,
-        "pairs_zero_lag": float(pairs[max_lag, max_lag]),
-        "max_lag": max_lag,
-    }
+    total = correlation.total()
+    block_factors = [correlation.block_factor(n) for n in range(2, size + 1)] or [1.0]
+    ring = np.ones((size, size), dtype=bool)
+    ring[1:-1, 1:-1] = False
+    info.update(
+        pairs_zero_lag=float(pairs[max_lag, max_lag]),
+        sum=total,
+        min_block_factor=float(min(block_factors)),
+        outer_ring_sum=float(correlation.rho[ring].sum()) if size > 1 else 0.0,
+    )
+    if not np.isfinite(total) or total <= 0 or min(block_factors) <= 0:
+        raise ValueError(
+            f"unphysical measured correlation (sum(rho)={total:.3g}, "
+            f"min block factor={min(block_factors):.3g})"
+        )
     return correlation, info
+
+
+# Isotropic model for rho fitted to block factors (NCORRn cards): a delta core
+# plus non-negative Gaussians of 12 widths 0.35 * 2**(k/2) px (0.35-15.8 px).
+_FIT_WIDTHS = 0.35 * 2.0 ** (np.arange(12) / 2.0)
+DEFAULT_FIT_HALF_WIDTH = 20
+DEFAULT_FIT_RIDGE = 1e-4
+
+
+def fit_block_factors(block_factors, *, half_width=DEFAULT_FIT_HALF_WIDTH,
+                      ridge=DEFAULT_FIT_RIDGE, source="NCORR-fit"):
+    """Isotropic rho whose block factors match ``block_factors`` (``{n: BF(n)}``).
+
+    Meant for the ``NCORRn`` cards of a PHANGS-7DT ``_err`` header (n = 2, 4,
+    8, 16), when no NOISECOR is available. The model is
+    ``rho = (1 - sum a) delta + sum a_k exp(-r^2 / 2 s_k^2)`` with ``a_k >= 0``
+    and ``sum a <= 1``, stored on ``(2 half_width + 1)`` pixels like NOISECOR. It is
+    fitted by non-negative least squares on the relative block-factor residuals,
+    with a small ridge term that spreads the weights.
+
+    On the 20 NGC3627 bands this reproduces the product NOISECOR block
+    factors within 3.3 % for n <= 16 and within 6.3 % for n = 24-40. sum(rho)
+    is within 3 % (median) and -12 to +6 % at worst.
+
+    Returns ``(NoiseCorrelation, info)`` with the per-size residuals.
+    Raises ``ValueError`` with fewer than two usable sizes (n >= 2, finite, > 0).
+    """
+    from scipy.optimize import minimize, nnls
+
+    targets = {}
+    for size, value in dict(block_factors).items():
+        try:
+            size, value = int(size), float(value)
+        except (TypeError, ValueError):
+            continue
+        if size >= 2 and np.isfinite(value) and value > 0:
+            targets[size] = value
+    if len(targets) < 2:
+        raise ValueError("need block factors for at least two block sizes (n >= 2)")
+    half_width = int(half_width)
+    sizes = sorted(targets)
+    lags = np.arange(-half_width, half_width + 1, dtype=np.float64)
+    r2 = lags[:, None] ** 2 + lags[None, :] ** 2
+    basis = [np.exp(-r2 / (2.0 * width ** 2)) for width in _FIT_WIDTHS]
+    delta = (r2 == 0).astype(np.float64)
+    goal = np.array([targets[n] for n in sizes])
+    model = np.array([[NoiseCorrelation(b).block_factor(n) for b in basis] for n in sizes])
+    design = (model - 1.0) / goal[:, None]
+    rhs = (goal - 1.0) / goal
+    if ridge and ridge > 0:
+        design = np.vstack([design, np.sqrt(float(ridge)) * np.eye(len(basis))])
+        rhs = np.concatenate([rhs, np.zeros(len(basis))])
+    weights, _ = nnls(design, rhs)
+    if weights.sum() > 1.0:
+        result = minimize(
+            lambda v: float(np.sum((design @ v - rhs) ** 2)),
+            weights / weights.sum(),
+            method="SLSQP",
+            bounds=[(0.0, None)] * len(weights),
+            constraints=[{"type": "ineq", "fun": lambda v: 1.0 - v.sum()}],
+        )
+        weights = np.clip(result.x, 0.0, None)
+        if weights.sum() > 1.0:
+            weights = weights / weights.sum()
+    rho = (1.0 - weights.sum()) * delta + sum(w * b for w, b in zip(weights, basis))
+    fitted = NoiseCorrelation.from_map(rho, source)
+    residuals = {n: fitted.block_factor(n) / targets[n] - 1.0 for n in sizes}
+    info = {
+        "sizes": sizes,
+        "targets": targets,
+        "residuals": residuals,
+        "max_residual": float(max(abs(v) for v in residuals.values())),
+        "terms": int(np.count_nonzero(weights > 1e-9)),
+    }
+    return fitted, info
 
 
 def empty_aperture_check(data, sigma, mask, rho, sizes=(3, 5, 9, 15), n_apertures=400, seed=0):

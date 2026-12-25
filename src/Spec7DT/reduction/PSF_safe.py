@@ -8,6 +8,7 @@ the public safe-PSF API beside the untouched legacy implementation in
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -94,6 +95,15 @@ class SafePSFConfig:
     allow_unvalidated_stationary: bool = False
     phase_sampling: Literal["native", "center"] = "native"
     psf_edge_mass_tolerance: float = 1e-4
+    # Empirical PSF of images without a supplied PSF: "mixture" (Gaussian-mixture fit to
+    # 10" stamps, the default) or "stack" (0.18, opt-in): median stack of stamps out to
+    # ``stack_radius_arcsec`` with neighbour masking and an annulus background, normalized
+    # inside ``ee_normalization_radius_arcsec`` and checked against the stars' growth
+    # curves at 9" and 12" (``stack_growth_tolerance``); see Spec7DT.psf.stack.
+    empirical_method: Literal["mixture", "stack"] = "mixture"
+    stack_radius_arcsec: float = 30.0
+    ee_normalization_radius_arcsec: float = 25.0
+    stack_growth_tolerance: float = 0.003
     # What to do when every measured or supplied PSF source fails and the model falls
     # back to a Gaussian built from the header FWHM (no wings): "alert" (default),
     # "error" (raise), or "allow" (detail message only).
@@ -112,6 +122,8 @@ class SafePSFConfig:
     kernel_solve_binning: Literal["auto", "off"] = "auto"
     max_target_trials: int = 12
     target_bisection_steps: int = 5
+    # Kernels solved in parallel (threads) per target trial; 1 = serial (0.18 default 4).
+    kernel_workers: int = 4
     kernel_sum_tolerance: float = 1e-6
     kernel_centroid_tolerance: float = 0.05
     kernel_edge_tolerance: float = 1e-4
@@ -142,12 +154,27 @@ class SafePSFConfig:
             raise ValueError("max_kernel_size must be an odd integer >= 3")
         if self.kernel_solve_binning not in {"auto", "off"}:
             raise ValueError("kernel_solve_binning must be 'auto' or 'off'")
+        if self.empirical_method not in {"mixture", "stack"}:
+            raise ValueError("empirical_method must be 'mixture' or 'stack'")
+        if not self.stack_radius_arcsec > self.ee_normalization_radius_arcsec > 0:
+            raise ValueError(
+                "stack_radius_arcsec must exceed ee_normalization_radius_arcsec (> 0); the "
+                "annulus between them gives the local background"
+            )
+        if not 0 < self.stack_growth_tolerance < 1:
+            raise ValueError("stack_growth_tolerance must lie in (0, 1)")
         if self.analytic_fallback not in {"alert", "error", "allow"}:
             raise ValueError("analytic_fallback must be 'alert', 'error' or 'allow'")
         if self.max_target_trials < 1:
             raise ValueError("max_target_trials must be positive")
         if self.target_bisection_steps < 0:
             raise ValueError("target_bisection_steps cannot be negative")
+        if (
+            not isinstance(self.kernel_workers, int)
+            or isinstance(self.kernel_workers, bool)
+            or self.kernel_workers < 1
+        ):
+            raise ValueError("kernel_workers must be a positive integer")
         regularization = tuple(float(value) for value in self.kernel_regularization)
         if not regularization or any(not np.isfinite(value) or value < 0 for value in regularization):
             raise ValueError("kernel_regularization must contain finite non-negative values")
@@ -925,6 +952,52 @@ class SafePointSpreadFunction:
         )
 
     @classmethod
+    def _stacked_model(cls, image, header, config):
+        """Stacked empirical PSF (``empirical_method='stack'``); raises ProviderUnavailable."""
+        from ..psf.stack import build_stacked_epsf
+
+        pixel_scale = float(useful_functions.get_pixel_scale(header))
+        header_fwhm = cls._header_fwhm(header)
+        if header_fwhm is not None and header_fwhm / pixel_scale < config.undersampled_fwhm_pixels:
+            raise ProviderUnavailable("undersampled image (header FWHM below undersampled_fwhm_pixels)")
+        try:
+            psf, info = build_stacked_epsf(
+                image,
+                pixel_scale,
+                fwhm_arcsec=header_fwhm,
+                saturation=header.get("SATURATE") or header.get("SATLEVEL"),
+                radius_arcsec=config.stack_radius_arcsec,
+                norm_radius_arcsec=config.ee_normalization_radius_arcsec,
+                growth_tolerance=config.stack_growth_tolerance,
+                min_stars=config.min_stars,
+            )
+        except ValueError as exc:
+            raise ProviderUnavailable(f"stacked ePSF: {exc}") from exc
+        model = _validate_psf(
+            psf,
+            pixel_scale,
+            "empirical-stack",
+            edge_tolerance=config.psf_edge_mass_tolerance,
+            negative_peak_tolerance=config.negative_peak_tolerance,
+            negative_mass_tolerance=config.negative_mass_tolerance,
+            provenance={
+                "stack_stars": info["stars"],
+                "stack_size": info["stamp_size"],
+                "ee_normalization_radius_arcsec": info["norm_radius_arcsec"],
+                "growth_difference": info["growth_difference"],
+            },
+        )
+        emit_detail(
+            f"Stacked ePSF: {info['stars']} stars, {info['stamp_size']} px stamps, "
+            f"growth-curve difference "
+            + ", ".join(
+                f'{100 * d:+.2f} % at {r:g}"'
+                for d, r in zip(info["growth_difference"], info["growth_radii_arcsec"])
+            )
+        )
+        return model
+
+    @classmethod
     def _provider_registry(cls, request, config, measurement_image, measurement_header):
         registry = PSFProviderRegistry.with_registered(validator=_validate_psf)
         registry.register(ExternalPSFProvider(validator=_validate_psf))
@@ -956,6 +1029,21 @@ class SafePointSpreadFunction:
             lambda candidate, _: not candidate.product.requires_output_effective_psf,
             empirical,
         ))
+
+        if config.empirical_method == "stack":
+            def stacked(_request, _config):
+                if measurement_image is None:
+                    raise ProviderUnavailable("measurement region is unavailable")
+                model = cls._stacked_model(measurement_image, measurement_header, _config)
+                return ResolvedPSF(model, singleton_ensemble(model), "empirical-stack")
+
+            # Tried before the mixture fit, which stays the fallback.
+            registry.register(FunctionalPSFProvider(
+                "empirical-stack",
+                60,
+                lambda candidate, _: not candidate.product.requires_output_effective_psf,
+                stacked,
+            ))
 
         def analytic(_request, _config):
             fwhm = cls._header_fwhm(measurement_header)
@@ -1317,7 +1405,17 @@ class SafePointSpreadFunction:
         return tuple(round(float(value), 8) for value in phase)
 
     @classmethod
-    def _target_samples(cls, source_ensemble, base_ensemble, sigma_arcsec, config):
+    def _target_samples(cls, source_ensemble, base_ensemble, sigma_arcsec, config, rendered=None):
+        if rendered is None:
+            rendered = cls._render_target_phases(base_ensemble, sigma_arcsec, config)
+        fallback = rendered.get(None)
+        if fallback is None:
+            fallback = next(iter(rendered.values()))
+        return [rendered.get(cls._phase_key(sample.phase), fallback) for sample in source_ensemble.samples]
+
+    @classmethod
+    def _render_target_phases(cls, base_ensemble, sigma_arcsec, config):
+        """Target PSF per phase of the base ensemble (shared by every band of a trial)."""
         groups = {}
         for sample in base_ensemble.samples:
             groups.setdefault(cls._phase_key(sample.phase), []).append(sample)
@@ -1354,10 +1452,26 @@ class SafePointSpreadFunction:
                 negative_mass_tolerance=config.negative_mass_tolerance,
                 frame=samples[0].model.frame,
             )
-        fallback = rendered.get(None)
-        if fallback is None:
-            fallback = next(iter(rendered.values()))
-        return [rendered.get(cls._phase_key(sample.phase), fallback) for sample in source_ensemble.samples]
+        return rendered
+
+    @staticmethod
+    def _match_key(ensemble, target_samples, native_sampling):
+        """Digest of every input of ``_match_ensemble`` (identical bands share one solve)."""
+        digest = sha256()
+
+        def add_model(model):
+            data = np.ascontiguousarray(np.asarray(model.data, dtype=np.float64))
+            digest.update(repr(data.shape).encode())
+            digest.update(data.view(np.uint8))
+            sampling = None if model.sampling is None else model.sampling.to_dict()
+            digest.update(repr((float(model.pixel_scale_arcsec), model.frame, sampling)).encode())
+
+        for sample, target in zip(ensemble.samples, target_samples):
+            add_model(sample.model)
+            digest.update(repr((float(sample.weight), sample.phase)).encode())
+            add_model(target)
+        digest.update(repr(PixelSampling.from_value(native_sampling).to_dict()).encode())
+        return digest.hexdigest()
 
     @classmethod
     def _attempt_target(
@@ -1369,7 +1483,20 @@ class SafePointSpreadFunction:
         base_ensemble,
         sigma_arcsec,
         config,
+        *,
+        first=(),
+        stop_at_first_failure=False,
+        executor=None,
     ):
+        """Solve every band's kernel for one target width.
+
+        Returns ``(results, failures, structural)``. Bands whose inputs are
+        identical share one solve. ``first`` lists band keys to solve first and
+        ``stop_at_first_failure`` skips the remaining bands once one fails
+        (Spec7DT 0.18: the trial fails anyway); ``executor`` solves in parallel.
+        A successful trial always holds every band, so the results do not depend
+        on the order, the early stop or the parallelism.
+        """
         if sigma_arcsec > 0:
             padding = int(np.ceil(6.0 * sigma_arcsec / base.pixel_scale_arcsec))
             base_data = np.pad(np.asarray(base.data, dtype=float), padding)
@@ -1394,64 +1521,148 @@ class SafePointSpreadFunction:
         failures = {}
         structural = set()
         ensemble_tree = cls._ensemble_tree(image_set).get(galaxy, {})
-        for observatory, bands in models.items():
-            for band, model in bands.items():
-                key = f"{galaxy}/{observatory}/{band}"
-                try:
-                    header = image_set.header[galaxy][observatory][band]
-                    native_scale = float(useful_functions.get_pixel_scale(header))
-                    product = (
-                        getattr(image_set, "product_metadata", {})
-                        .get(galaxy, {})
-                        .get(observatory, {})
-                        .get(band)
-                    )
-                    native_sampling = (
-                        ImageProductMetadata.from_value(product).sampling
-                        if product is not None
-                        else None
-                    )
-                    if native_sampling is None:
-                        native_sampling = PixelSampling.isotropic(native_scale)
-                    ensemble = ensemble_tree.get(observatory, {}).get(band)
-                    if ensemble is None:
-                        ensemble = singleton_ensemble(model)
-                    target_samples = cls._target_samples(
-                        ensemble,
-                        base_ensemble,
-                        sigma_arcsec,
-                        config,
-                    )
-                    kernel, matched, target_native, metrics = cls._match_ensemble(
-                        ensemble,
-                        target_model,
-                        native_sampling,
-                        config,
-                        target_samples=target_samples,
-                    )
-                    target_native_model = EffectivePSF(
-                        np.asarray(target_native, dtype=np.float32),
-                        native_scale,
-                        target_model.fwhm_arcsec,
-                        target_model.r50_arcsec,
-                        target_model.r80_arcsec,
-                        target_model.source,
-                        frame="image",
-                        sampling=native_sampling,
-                        provenance={"ensemble_size": len(ensemble.samples)},
-                    )
-                    results.setdefault(observatory, {})[band] = PSFMatchResult(
-                        input_psf=model,
-                        target_psf=target_native_model,
-                        kernel=np.asarray(kernel, dtype=np.float32),
-                        matched_psf=np.asarray(matched, dtype=np.float32),
-                        metrics=metrics,
-                    )
-                except KernelSizeError as exc:
-                    failures[key] = str(exc)
+        rendered = None
+        items = [
+            (observatory, band, model)
+            for observatory, bands in models.items()
+            for band, model in bands.items()
+        ]
+        if first:
+            first = set(first)
+            items.sort(key=lambda item: f"{galaxy}/{item[0]}/{item[1]}" not in first)
+
+        # Cheap per-band inputs; bands with the same match key share one solve.
+        prepared = []
+        for observatory, band, model in items:
+            key = f"{galaxy}/{observatory}/{band}"
+            try:
+                header = image_set.header[galaxy][observatory][band]
+                native_scale = float(useful_functions.get_pixel_scale(header))
+                product = (
+                    getattr(image_set, "product_metadata", {})
+                    .get(galaxy, {})
+                    .get(observatory, {})
+                    .get(band)
+                )
+                native_sampling = (
+                    ImageProductMetadata.from_value(product).sampling
+                    if product is not None
+                    else None
+                )
+                if native_sampling is None:
+                    native_sampling = PixelSampling.isotropic(native_scale)
+                ensemble = ensemble_tree.get(observatory, {}).get(band)
+                if ensemble is None:
+                    ensemble = singleton_ensemble(model)
+                if rendered is None:
+                    rendered = cls._render_target_phases(base_ensemble, sigma_arcsec, config)
+                target_samples = cls._target_samples(
+                    ensemble, base_ensemble, sigma_arcsec, config, rendered=rendered
+                )
+                match_key = cls._match_key(ensemble, target_samples, native_sampling)
+            except Exception as exc:
+                failures[key] = str(exc)
+                if stop_at_first_failure:
+                    return results, failures, structural
+                continue
+            prepared.append(
+                (key, observatory, band, model, native_scale, native_sampling, ensemble,
+                 target_samples, match_key)
+            )
+
+        unique = {}
+        for entry in prepared:
+            unique.setdefault(entry[-1], entry)
+        outcomes = {}
+
+        def solve(entry):
+            _, _, _, _, _, native_sampling, ensemble, target_samples, _ = entry
+            try:
+                return ("ok", cls._match_ensemble(
+                    ensemble,
+                    target_model,
+                    native_sampling,
+                    config,
+                    target_samples=target_samples,
+                ))
+            except KernelSizeError as exc:
+                return ("structural", str(exc))
+            except Exception as exc:
+                return ("fail", str(exc))
+
+        queue = list(unique.items())
+        while queue:
+            match_key, entry = queue.pop(0)
+            started = time.perf_counter()
+            outcomes[match_key] = solve(entry)
+            if stop_at_first_failure and outcomes[match_key][0] != "ok":
+                queue = []
+                break
+            pool = (
+                executor.get(len(queue))
+                if executor is not None
+                and len(queue) >= 2
+                and time.perf_counter() - started >= _PARALLEL_MIN_SOLVE_SECONDS
+                else None
+            )
+            if pool is not None:
+                break
+        if queue:
+            from concurrent.futures import FIRST_COMPLETED, wait
+
+            pending = {
+                executor.submit(
+                    _solve_match_job,
+                    (entry[6], target_model, entry[5], config, entry[7]),
+                ): match_key
+                for match_key, entry in queue
+            }
+            stopped = False
+            while pending:
+                done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+                for future in done:
+                    match_key = pending.pop(future)
+                    if future.cancelled():
+                        continue
+                    try:
+                        outcomes[match_key] = future.result()
+                    except Exception as exc:  # worker crashed: solve here instead
+                        executor.broken(exc)
+                        outcomes[match_key] = solve(unique[match_key])
+                    if stop_at_first_failure and outcomes[match_key][0] != "ok" and not stopped:
+                        stopped = True
+                        for other in pending:
+                            other.cancel()
+
+        for key, observatory, band, model, native_scale, native_sampling, ensemble, _, match_key in prepared:
+            outcome = outcomes.get(match_key)
+            if outcome is None:
+                continue
+            status, value = outcome
+            if status != "ok":
+                failures[key] = value
+                if status == "structural":
                     structural.add(key)
-                except Exception as exc:
-                    failures[key] = str(exc)
+                continue
+            kernel, matched, target_native, metrics = value
+            target_native_model = EffectivePSF(
+                np.asarray(target_native, dtype=np.float32),
+                native_scale,
+                target_model.fwhm_arcsec,
+                target_model.r50_arcsec,
+                target_model.r80_arcsec,
+                target_model.source,
+                frame="image",
+                sampling=native_sampling,
+                provenance={"ensemble_size": len(ensemble.samples)},
+            )
+            results.setdefault(observatory, {})[band] = PSFMatchResult(
+                input_psf=model,
+                target_psf=target_native_model,
+                kernel=np.array(kernel, dtype=np.float32),
+                matched_psf=np.array(matched, dtype=np.float32),
+                metrics=dict(metrics),
+            )
         return results, failures, structural
 
     @classmethod
@@ -1493,6 +1704,37 @@ class SafePointSpreadFunction:
         prepared = {}
         summaries = {}
         failures = {}
+        pool = _KernelPool(config.kernel_workers) if config.kernel_workers > 1 else None
+        try:
+            cls._prepare_galaxies(
+                image_set, all_models, config, pool, prepared, summaries, failures
+            )
+        finally:
+            if pool is not None:
+                pool.shutdown()
+        if failures:
+            raise PSFMatchError(failures)
+        image_set._psf_match = prepared
+        for galaxy, observatories in prepared.items():
+            for observatory, bands in observatories.items():
+                for band, result in bands.items():
+                    binning = result.metrics.get("solve_binning")
+                    emit_detail(
+                        f"Safe PSF kernel {galaxy}/{observatory}/{band}: shape={result.kernel.shape}, "
+                        + (f"solved on {int(binning)}x binned grid, " if binning else "")
+                        + f"target={result.target_psf.fwhm_arcsec:.6g} arcsec, "
+                        f"L1={result.metrics['l1_error']:.4g}, EE={result.metrics['ee_max_error']:.4g}"
+                    )
+        return AnalysisProduct(kind="psf_match", data=summaries, metadata={"strategy": "safe"})
+
+    @classmethod
+    def _prepare_galaxies(cls, image_set, all_models, config, pool, prepared, summaries, failures):
+        """Target-width search per galaxy (trial ladder, then bisection).
+
+        Since 0.18 every attempt solves the bands that failed last first and
+        stops at the first failure; a failing galaxy reports only the bands
+        that were evaluated.
+        """
         for galaxy, models in all_models.items():
             flattened = [
                 (observatory, band, model)
@@ -1513,32 +1755,42 @@ class SafePointSpreadFunction:
             success_sigma = None
             success_results = None
             trial_failures = None
+            failed_first = ()
+
+            def attempt(sigma):
+                return cls._attempt_target(
+                    image_set, galaxy, models, base, base_ensemble, sigma, config,
+                    first=failed_first, stop_at_first_failure=True, executor=pool,
+                )
+
             for trial in range(config.max_target_trials):
                 sigma = 0.0 if trial == 0 else base.fwhm_arcsec * 0.05 * 1.5 ** (trial - 1)
-                results, current_failures, structural = cls._attempt_target(
-                    image_set, galaxy, models, base, base_ensemble, sigma, config
-                )
+                results, current_failures, structural = attempt(sigma)
                 if not current_failures:
                     success_sigma = sigma
                     success_results = results
                     break
                 last_failure_sigma = sigma
                 trial_failures = current_failures
+                failed_first = tuple(current_failures)
                 if structural:
                     # A wider target needs an even larger kernel; retrying cannot help.
                     break
             if success_results is None:
-                failures.update(trial_failures or {galaxy: "target search failed"})
+                if trial_failures:
+                    note = " (bands after the first failure were not evaluated)"
+                    failures.update({key: f"{value}{note}" for key, value in trial_failures.items()})
+                else:
+                    failures[galaxy] = "target search failed"
                 continue
             if success_sigma and config.target_bisection_steps:
                 low, high = last_failure_sigma, success_sigma
                 for _ in range(config.target_bisection_steps):
                     middle = 0.5 * (low + high)
-                    results, current_failures, _ = cls._attempt_target(
-                        image_set, galaxy, models, base, base_ensemble, middle, config
-                    )
+                    results, current_failures, _ = attempt(middle)
                     if current_failures:
                         low = middle
+                        failed_first = tuple(current_failures)
                     else:
                         high = middle
                         success_sigma = middle
@@ -1549,20 +1801,6 @@ class SafePointSpreadFunction:
                 "safety_sigma_arcsec": float(success_sigma or 0.0),
                 "bands": sum(len(bands) for bands in success_results.values()),
             }
-        if failures:
-            raise PSFMatchError(failures)
-        image_set._psf_match = prepared
-        for galaxy, observatories in prepared.items():
-            for observatory, bands in observatories.items():
-                for band, result in bands.items():
-                    binning = result.metrics.get("solve_binning")
-                    emit_detail(
-                        f"Safe PSF kernel {galaxy}/{observatory}/{band}: shape={result.kernel.shape}, "
-                        + (f"solved on {int(binning)}x binned grid, " if binning else "")
-                        + f"target={result.target_psf.fwhm_arcsec:.6g} arcsec, "
-                        f"L1={result.metrics['l1_error']:.4g}, EE={result.metrics['ee_max_error']:.4g}"
-                    )
-        return AnalysisProduct(kind="psf_match", data=summaries, metadata={"strategy": "safe"})
 
     @classmethod
     def pretrim(
@@ -1647,7 +1885,10 @@ class SafePointSpreadFunction:
                 raise ValueError("Science and STD error map shapes do not match")
             if np.any(np.isfinite(error) & (error < 0)):
                 raise ValueError("STD error map contains finite negative values")
-            finite = np.isfinite(error) & np.isfinite(image_data)
+            # A zero error (e.g. the coverage gaps of an estimated map) is not a
+            # measurement: it counts as missing support, like NaN (0.18, P3).
+            with np.errstate(invalid="ignore"):
+                finite = np.isfinite(error) & (error > 0) & np.isfinite(image_data)
             variance = np.where(finite, error.astype(float) ** 2, 0.0).astype(np.float32)
             convolved_variance = engine.convolve(variance, kernel ** 2)
             support = engine.convolve(finite.astype(np.float32), kernel)
@@ -1700,6 +1941,81 @@ class SafePointSpreadFunction:
         image_set.update_header(updated_header, galaxy_name, observatory, band)
         if uncertainty is not None:
             image_set.update_error(uncertainty, galaxy_name, observatory, band)
+
+
+# A trial goes parallel only after a serial solve took at least this long, so
+# fast (e.g. Gaussian) kernels do not pay for starting worker processes.
+_PARALLEL_MIN_SOLVE_SECONDS = 1.0
+
+
+def _solve_match_job(payload):
+    """Worker-process kernel solve (module level so that it can be pickled)."""
+    ensemble, target_model, native_sampling, config, target_samples = payload
+    try:
+        return ("ok", SafePointSpreadFunction._match_ensemble(
+            ensemble, target_model, native_sampling, config, target_samples=target_samples
+        ))
+    except KernelSizeError as exc:
+        return ("structural", str(exc))
+    except Exception as exc:
+        return ("fail", str(exc))
+
+
+class _KernelPool:
+    """Process pool for kernel solves, started on first use (``kernel_workers`` > 1).
+
+    Threads do not help: the solver holds the GIL. Workers are forked, so they
+    share the parent's models and never re-run the user's script (``spawn`` and
+    ``forkserver`` would re-import an unguarded ``__main__``). The workers only
+    run numpy/scipy solves. Where ``fork`` is unavailable the solves stay serial
+    (detail message).
+    """
+
+    def __init__(self, workers):
+        self.workers = int(workers)
+        self._pool = None
+        self._failed = False
+
+    def get(self, remaining):
+        if self._failed or self.workers <= 1:
+            return None
+        if self._pool is None:
+            try:
+                import multiprocessing
+                from concurrent.futures import ProcessPoolExecutor
+
+                if "fork" not in multiprocessing.get_all_start_methods():
+                    raise RuntimeError("the 'fork' start method is not available")
+                self._pool = ProcessPoolExecutor(
+                    max_workers=self.workers, mp_context=multiprocessing.get_context("fork")
+                )
+                emit_detail(f"Safe PSF kernels: solving in {self.workers} worker processes")
+            except Exception as exc:
+                self.broken(exc)
+                return None
+        return self._pool
+
+    def submit(self, *args):
+        # Workers are forked on submit. Python 3.12+ warns when a process with threads
+        # (e.g. the progress display) forks; the workers use no lock of those threads.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r".*multi-threaded.*fork", category=DeprecationWarning
+            )
+            return self._pool.submit(*args)
+
+    def broken(self, exc):
+        if not self._failed:
+            emit_detail(f"Safe PSF kernels: parallel solving unavailable ({exc}); solving serially")
+        self._failed = True
+        self.shutdown()
+
+    def shutdown(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool = None
 
 
 def _write_sampling_header(header, model):

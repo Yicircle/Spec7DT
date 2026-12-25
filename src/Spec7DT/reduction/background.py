@@ -538,7 +538,107 @@ def _constant_candidate(image, sky_valid, noise_rms):
     )
 
 
-def _automatic_thumbnail_model(image, coverage_mask, source_mask, noise_rms, mode):
+def _galaxy_extent(image_data, coverage_mask):
+    """The extended source at the image centre, for the mesh limit (0.18, P1.5).
+
+    Detected on a block-averaged copy (``noise.correlation.galaxy_segment``,
+    2 sigma). Only the segment that contains the image centre counts, so a sky
+    gradient towards an edge is not taken for a galaxy. Returns
+    ``{"extent": (ny, nx), "segment": blocks, "factor": f}`` in native pixels,
+    or None.
+    """
+    from ..noise.correlation import galaxy_segment
+
+    shape = np.shape(image_data)
+    try:
+        segment, factor = galaxy_segment(
+            image_data, coverage_mask, center_yx=(shape[0] // 2, shape[1] // 2)
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        emit_detail(f"Background mesh limit: galaxy detection failed ({exc})")
+        return None
+    if segment is None:
+        return None
+    cy = min(shape[0] // 2 // factor, segment.shape[0] - 1)
+    cx = min(shape[1] // 2 // factor, segment.shape[1] - 1)
+    if not segment[cy, cx]:
+        return None
+    rows = np.flatnonzero(segment.any(axis=1))
+    cols = np.flatnonzero(segment.any(axis=0))
+    extent = (
+        int((rows[-1] - rows[0] + 1) * factor),
+        int((cols[-1] - cols[0] + 1) * factor),
+    )
+    return {"extent": extent, "segment": segment, "factor": int(factor)}
+
+
+def _segment_on_thumbnail(galaxy, stride, thumbnail_shape):
+    """The galaxy block map sampled on the thumbnail grid."""
+    segment, factor = galaxy["segment"], galaxy["factor"]
+    rows = np.arange(thumbnail_shape[0]) * stride // factor
+    cols = np.arange(thumbnail_shape[1]) * stride // factor
+    inside = (rows[:, None] < segment.shape[0]) & (cols[None, :] < segment.shape[1])
+    sampled = segment[
+        np.minimum(rows, segment.shape[0] - 1)[:, None],
+        np.minimum(cols, segment.shape[1] - 1)[None, :],
+    ]
+    return sampled & inside
+
+
+def _galaxy_light_removed(image, background, coverage_mask, segment, box, filter_size):
+    """Fraction of the galaxy's light that the selected mesh removes.
+
+    Galaxy light raises the mesh up to ``filter_size // 2 + 1`` boxes beyond
+    the galaxy. The sky under the galaxy is taken as a quadratic surface fitted
+    to the mesh in the ring one box wide outside that zone; what the mesh holds
+    above it inside the segment is galaxy light it removes. NaN when the ring
+    has too few pixels.
+    """
+    inside = np.asarray(segment, dtype=bool) & ~coverage_mask
+    if not np.any(inside):
+        return np.nan
+    rows = np.flatnonzero(inside.any(axis=1))
+    cols = np.flatnonzero(inside.any(axis=0))
+    reach = int(filter_size[0]) // 2 + 1
+    inner_y, inner_x = reach * int(box[0]), reach * int(box[1])
+    outer_y, outer_x = inner_y + int(box[0]), inner_x + int(box[1])
+    ny, nx = inside.shape
+    y0, y1 = max(0, rows[0] - outer_y), min(ny, rows[-1] + 1 + outer_y)
+    x0, x1 = max(0, cols[0] - outer_x), min(nx, cols[-1] + 1 + outer_x)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    near = (
+        (yy >= rows[0] - inner_y) & (yy <= rows[-1] + inner_y)
+        & (xx >= cols[0] - inner_x) & (xx <= cols[-1] + inner_x)
+    )
+    ring = ~near & ~coverage_mask[y0:y1, x0:x1]
+    if np.count_nonzero(ring) < 100:
+        return np.nan
+    u = (xx - x0) / max(1.0, x1 - x0 - 1.0) - 0.5
+    v = (yy - y0) / max(1.0, y1 - y0 - 1.0) - 0.5
+    design = np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], axis=-1)
+    model = np.asarray(background, dtype=float)[y0:y1, x0:x1]
+    coefficients, *_ = np.linalg.lstsq(design[ring], model[ring], rcond=None)
+    sky = design @ coefficients
+    inside = inside[y0:y1, x0:x1]
+    light = float(np.sum((np.asarray(image, dtype=float)[y0:y1, x0:x1] - sky)[inside]))
+    removed = float(np.sum((model - sky)[inside]))
+    return removed / light if light > 0 else np.nan
+
+
+def _mesh_too_small(box, galaxy):
+    extent = galaxy["extent"]
+    return box[0] < extent[0] or box[1] < extent[1]
+
+
+def _automatic_thumbnail_model(
+    image, coverage_mask, source_mask, noise_rms, mode, *, full_shape=None, galaxy=None
+):
+    """Pick constant, plane or mesh on the thumbnail.
+
+    ``galaxy`` is a callable returning :func:`_galaxy_extent` (evaluated only
+    when neither the constant nor the plane passes). Mesh boxes smaller than
+    that extent in native pixels (``full_shape``) are not considered.
+    """
     sky_valid = ~coverage_mask & ~source_mask
     sky_count = np.count_nonzero(sky_valid)
     sky_fraction = sky_count / max(1, np.count_nonzero(~coverage_mask))
@@ -582,8 +682,29 @@ def _automatic_thumbnail_model(image, coverage_mask, source_mask, noise_rms, mod
     except ValueError:
         pass
 
+    extent = None
+    if galaxy is not None and not any(candidate["passes"] for candidate in candidates):
+        extent = galaxy()
     for mesh_count in _AUTO_MESH_COUNTS:
         box_size = _mesh_box_size(image.shape, mesh_count)
+        full_box = _mesh_box_size(full_shape or image.shape, mesh_count)
+        if extent is not None and _mesh_too_small(full_box, extent):
+            for filter_size in _AUTO_FILTER_SIZES:
+                candidates.append(
+                    {
+                        "algorithm": "mesh",
+                        "mesh_count": int(mesh_count),
+                        "box_size": tuple(int(v) for v in box_size),
+                        "filter_size": tuple(int(v) for v in filter_size),
+                        "score": np.nan,
+                        "passes": False,
+                        "rejection_reason": (
+                            f"box {full_box[0]}x{full_box[1]} px smaller than the galaxy "
+                            f"({extent['extent'][0]}x{extent['extent'][1]} px)"
+                        ),
+                    }
+                )
+            continue
         for filter_size in _AUTO_FILTER_SIZES:
             try:
                 model = _background2d(
@@ -653,6 +774,38 @@ def _rms_provider(image, coverage_mask, source_mask, fallback_rms):
         return _ScalarRms(np.shape(image), fallback_rms)
 
 
+def _report_mesh(selected, thumbnail, thumb_coverage, stride, box, galaxy, target):
+    """Alert for a selected mesh, with the galaxy light it removes (0.18, P1.5)."""
+    selected["galaxy_extent_px"] = None if galaxy is None else tuple(galaxy["extent"])
+    selected["galaxy_light_removed"] = np.nan
+    if galaxy is None:
+        detail = (
+            "no extended source covers the image centre, so the galaxy light it "
+            "removes was not estimated"
+        )
+    else:
+        loss = _galaxy_light_removed(
+            thumbnail,
+            selected["background"],
+            thumb_coverage,
+            _segment_on_thumbnail(galaxy, stride, thumbnail.shape),
+            selected["box_size"],
+            selected["filter_size"],
+        )
+        selected["galaxy_light_removed"] = float(loss)
+        detail = (
+            f"it removes about {100.0 * loss:.1f} % of the galaxy light inside its "
+            f"2-sigma isophote ({galaxy['extent'][0]}x{galaxy['extent'][1]} px; "
+            "sky from the mesh beyond the galaxy's reach)"
+        )
+    emit_alert(
+        f"mesh background selected (box {box[0]}x{box[1]} px); {detail}. "
+        "BackgroundConfig(mode='constant') keeps the galaxy light.",
+        context=target,
+        dedupe_key=f"background.mesh.{target}",
+    )
+
+
 def _make_background_model(image_data, coverage_mask, target, config):
     if np.all(coverage_mask):
         raise ValueError(f"Cannot estimate background for {target}: no finite nonzero pixels")
@@ -690,12 +843,21 @@ def _make_background_model(image_data, coverage_mask, target, config):
     if not np.isfinite(noise_rms) or noise_rms <= 0:
         noise_rms = initial_rms
 
+    galaxy_cache = []
+
+    def galaxy():
+        if not galaxy_cache:
+            galaxy_cache.append(_galaxy_extent(image_data, coverage_mask))
+        return galaxy_cache[0]
+
     selected, candidates = _automatic_thumbnail_model(
         thumbnail,
         thumb_coverage,
         source_mask,
         noise_rms,
         config.mode,
+        full_shape=np.shape(image_data),
+        galaxy=galaxy,
     )
     if selected.get("fallback"):
         warning_text = (
@@ -754,6 +916,7 @@ def _make_background_model(image_data, coverage_mask, target, config):
             background_source = full_model
             rms_source = full_model
             full_box_size = full_box
+            _report_mesh(selected, thumbnail, thumb_coverage, stride, full_box, galaxy(), target)
     if algorithm == "plane":
         try:
             background_source, coefficients = _fit_plane(image_data, fit_valid)
@@ -1050,9 +1213,10 @@ def _measure_native_correlation(
         if callable(updater):
             updater(updated, galaxy_name, observatory, band)
     emit_detail(
-        f"Noise correlation {target}: measured on {info['tiles']} sky tiles, "
-        f"max_lag={info['max_lag']}, sum(rho)={correlation.total():.3f}, "
-        f"NCORRF3={correlation.block_factor(3):.3f}"
+        f"Noise correlation {target}: measured on {info['tiles']} sky tiles of "
+        f"{info.get('tile_size')} px ({info.get('sky_pixels', 0):.0f} sky pixels, galaxy mask "
+        f"{100 * info.get('galaxy_mask_fraction', 0.0):.0f} %), max_lag={info['max_lag']}, "
+        f"sum(rho)={correlation.total():.3f}, NCORRF3={correlation.block_factor(3):.3f}"
     )
     return correlation
 
@@ -1108,6 +1272,18 @@ def _update_background_header(
         updated[f"{prefix}GFIL"] = (
             "x".join(str(int(v)) for v in filter_size),
             "Background mesh filter yx",
+        )
+    extent = diagnostics.get("galaxy_extent_px")
+    if extent is not None:
+        updated[f"{prefix}GEXT"] = (
+            "x".join(str(int(v)) for v in extent),
+            "Galaxy extent yx [px] (mesh limit)",
+        )
+    loss = diagnostics.get("galaxy_light_removed")
+    if loss is not None and np.isfinite(loss):
+        updated[f"{prefix}GLOS"] = (
+            float(loss),
+            "Galaxy light fraction removed by the mesh",
         )
     coefficients = diagnostics.get("coefficients")
     if coefficients is not None:

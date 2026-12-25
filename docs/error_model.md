@@ -90,7 +90,7 @@ config = ErrorModelConfig(
     frame_exptime={},                     # e.g. {"7DT": 60.0}: seconds per frame (overrides the header)
     effective_gain={},                    # e.g. {"7DT": 27.3}: e-/ADU of the coadd
     measure_correlation=("7DT",),         # measure native pixel correlation on sky; False: off
-    correlation_max_lag=3,                # lags measured (pixels)
+    correlation_max_lag=20,               # lags measured (pixels; 3 before 0.18)
 )
 ```
 
@@ -176,18 +176,23 @@ The model travels with the catalogue:
   {"shape": [ny, nx], "bands": {<flux column>: {"error_column", "observatory",
   "band", "f_sys_plane", "f_sys_group", "group", "detector", "rho", "rho_total",
   "rho_source", "rho_reason", "fraction_source", "zp_key", "zp_used", "ezp_key",
-  "ezp_used"}}}}}`. The `zp_*` fields name the zero point of the unit conversion
+  "ezp_used", "product_noise"}}}}}`. The `zp_*` fields name the zero point of the unit conversion
   (`None` for bands without one). `rho_source`/`rho_reason` are the band's
-  `RHOSRC`/`RHOWHY` cards (see "Provenance of ρ" below). The mapping is shared between copies of the
+  `RHOSRC`/`RHOWHY` cards (see "Provenance of ρ" below). `product_noise`
+  (0.18) maps the noise cards copied from the product's `_err` header and
+  NOISECOR HDU (ERR_CHI, NCORRn, BLKRn/BLKBn, NCCODE, …;
+  `Spec7DT.noise.product_cards`) to their values; `{}` when there are none.
+  These cards describe the product on its native grid. The mapping is shared between copies of the
   DataFrame, so treat it as read-only. Row id `<galaxy>_<flat index>` locates
   the pixel on the final image grid.
 * FITS catalogues (`write_catalog`) get one `<GAL>_ERRMODEL` table per galaxy.
   Its columns are `flux_column`, `error_column`, `observatory`, `band`,
   `group`, `detector` (−1 if none), `f_sys_plane`, `f_sys_group`, `f_sys`,
   `rho_total`, `NCORRF3`, `fraction_source`, `rho_source`, `rho_reason`, `rho`
-  (JSON), `zp_key`, `zp_used`, `ezp_key` and `ezp_used` (`""`/NaN when none;
-  the zero-point columns are absent in catalogues written before ZP_TOT support,
-  the `rho_*` columns before 0.17.1). Its header holds
+  (JSON), `zp_key`, `zp_used`, `ezp_key`, `ezp_used` (`""`/NaN when none) and
+  `product_noise` (JSON). The zero-point columns are absent in catalogues
+  written before ZP_TOT support, the `rho_*` columns before 0.17.1 and
+  `product_noise` before 0.18. Its header holds
   `EMGAL`, `EMVER`, `EMNY`, `EMNX`, `EMSYSERR` and `EMCORTOT`. Every existing HDU
   and column is unchanged, so readers of older catalogues keep working. ASCII
   drilling sidecars carry the same model under `error_model`.
@@ -224,6 +229,37 @@ A full covariance between bands *a* and *b* of one pixel or total is
 `SedDrillSession` shows total errors in absolute mode. In ratio mode it uses
 the statistical errors, because a band's systematic error scales every pixel
 alike and cancels in a pixel-to-pixel ratio.
+
+## Invalid pixels (0.18)
+
+A pixel is invalid when its flux or error is not finite, or its error is ≤ 0.
+It stays invalid through the pipeline; the floor is never added to it.
+
+| stage | invalid pixel | record |
+|---|---|---|
+| PSF convolution | error NaN wherever the kernel touches one | – |
+| registration (SWarp) | flux and error NaN | `REGVALID`, `NREGINV` |
+| unit conversion | flux 0, error 999 | `NINVALID`, `NERRLE0` |
+| binning | bin error ≥ 999 (NaN stays NaN); flux = sum of the valid pixels | `NBININV` |
+| catalogue | flux and error NaN (written as −99) | `df.attrs["spec7dt_invalid_pixels"]` |
+
+Registration is strict. An output pixel is NaN unless all of it is valid
+input:
+
+* inputs with invalid pixels also send a 0/1 validity map through SWarp, and
+  a resampled value below 1 marks a hole;
+* pixels with zero SWarp weight are NaN;
+* pixels whose corners fall outside the input array are NaN. SWarp
+  renormalizes such edge pixels, and a validity map cannot reveal them.
+
+For PHANGS-7DT, `_err` NaN (`ERRNAN = 'weight<=0'`) marks no coverage and
+filled holes, including pixels whose flux is not 0. Without `_err`, the
+estimated error map is 0 where the flux is exactly 0, so those pixels are
+invalid too.
+
+`add_total_flux_rows` sums each band over its remaining entries. A band that
+lost pixels covers fewer pixels than the others; one alert per galaxy names
+these bands with their valid fraction.
 
 ## Do not count the systematic error twice
 
@@ -271,38 +307,80 @@ Resampled coadds are not white either: the 7DT coadds (`RESAMPT1 = 'LANCZOS3'`)
 have `ρ(±1) ≈ 0.1`, `ρ(±2) ≈ −0.04` and `Σρ ≈ 1.6–1.9`. Treated as white, their
 aperture, binned and total statistical errors come out 15–40 % low.
 
-For observatories listed in `measure_correlation` (default: 7DT) the background
-step (or the error-estimation step) therefore measures ρ on source-free sky
-when the band has no correlation of its own (no stored ρ, no `NCORR*` cards):
+### Where ρ comes from (0.18)
 
-* the background-subtracted image is cut into 512 × 512 tiles and the (up to)
-  eight tiles with the most usable sky are used, so the galaxy is avoided;
+When an image is loaded, the first available source wins
+(`Spec7DT.noise.supply`):
+
+1. the `NOISECOR` HDU of the flux file (`RHOSRC = 'NOISECOR'`);
+2. the `NOISECOR` HDU of the `_err` file (`'NOISECOR-ERR'`). If both files have
+   one and they differ, the flux file's is used and an alert is raised;
+3. an ACF or ρ FITS file given to the loader (`'ACF-FILE'`):
+   `ImageQuery.queryAllImages(pattern, noise_correlation_files={"NGC3627-7DT-m500": "…_acf.fits"})`.
+   Keys may be the image path, file name or stem, `(galaxy, observatory, band)`
+   or `"galaxy/observatory/band"`. Keys that match no image raise an alert. A
+   file given for a band that already has a NOISECOR is not used (alert); use
+   `set_noise_correlation()` after loading to override;
+4. a fit to the `NCORR2/4/8/16` cards of the `_err` header (`'NCORR-FIT'`,
+   `fit_block_factors`). The model is a delta core plus non-negative Gaussians
+   of 0.35–15.8 px on 41 × 41 pixels. On NGC 3627 it reproduces the product
+   NOISECOR block factors within 3.3 % for n ≤ 16, within 6.3 % for n = 24–40,
+   and sum(ρ) within −12…+6 %. Fits that miss the cards by more than 10 % are
+   not used (alert);
+5. measurement on sky in the background step (`'SKY-L<n>'`, below);
+6. white noise, with an alert (`'WHITE'`).
+
+Spec7DT checkpoints (`S7STEP` card) and outputs that already record `RHOSRC`
+are not re-supplied.
+
+### Measurement on sky
+
+For observatories listed in `measure_correlation` (default: 7DT) the background
+step (or the error-estimation step) measures ρ on source-free sky when the band
+has no correlation of its own (no stored ρ, no `NCORR*` cards):
+
+* the extended galaxy is masked first: the segment 2σ above the median of a
+  block-averaged copy (at most 1024 px on a side), dilated by half its radius
+  (at least 25 px);
+* the background-subtracted image is cut into square tiles of at most 512 px,
+  and at most a third of the shorter side. The (up to) eight tiles with the most
+  usable sky are used. At least 3 tiles and `100 (2L + 1)²` sky pixels are
+  required;
 * sources are positive excursions above 4σ of a 5 × 5 mean, plus single pixels
   beyond ±6σ, grown by 5 pixels (detection on the smoothed map keeps the mask
   from biasing the covariance);
-* a 33 × 33 masked local mean is subtracted, and its known bias is corrected;
-* lags up to `correlation_max_lag` (default 3, the LANCZOS3 support) are pooled
-  over the tiles and normalised at zero lag.
+* a plane fitted to each tile's sky is subtracted, and the bias of that
+  subtraction (about 3 Σρ / N per lag) is corrected;
+* lags up to `correlation_max_lag` (default 20, like the PHANGS-7DT NOISECOR)
+  are pooled over the tiles by FFT and normalised at zero lag;
+* the result is refused when the bias correction is unstable or when sum(ρ) or
+  a block factor is not positive.
+
+On the 20 NGC 3627 7DT bands (full frames) the 0.18 measurer gives 16 × 16
+block factors within −8.6…−0.1 % of the product NOISECOR and sum(ρ) within
+−11…+8 %. The 0.17 measurer (33-px local mean, lag 3) was 34–63 % low in the
+16 × 16 block factor.
 
 The result is stored like any other ρ, written as `NCORRF2..16`/`NCORRTOT`
-with `RHOSRC = 'SKY-L3'`, and propagated through convolution, registration,
-binning, checkpoints and totals. If no tile has enough sky, or the measured
-sum(ρ) is not finite or ≤ 0.1, an alert is raised and the band stays white
-(`RHOSRC = 'WHITE'`, `RHOWHY = 'measure-failed: …'` or `'rejected: sum=…'`). Bands with a provided error map and no background
+with `RHOSRC = 'SKY-L20'`, and propagated through convolution, registration,
+binning, checkpoints and totals. If there is not enough sky, the measurement is
+refused, or the measured sum(ρ) is not finite or ≤ 0.1, an alert is raised and
+the band stays white (`RHOSRC = 'WHITE'`, `RHOWHY = 'measure-failed: …'` or
+`'rejected: sum=…'`). Bands with a provided error map and no background
 step are not measured; store ρ yourself in that case:
 
 ```python
 from Spec7DT.noise import empty_aperture_check, measure_sky_noise_correlation
 
-rho, info = measure_sky_noise_correlation(sky_subtracted, invalid_mask, max_lag=3)
+rho, info = measure_sky_noise_correlation(sky_subtracted, invalid_mask, max_lag=20)
 image_set.set_noise_correlation(galaxy, observatory, band, rho)   # propagated by every step
 
 # Independent check on any image: ratio ≈ 1 when the errors are right.
 empty_aperture_check(data, error_map, sky_mask, rho, sizes=(3, 5, 9))
 ```
 
-Check on the NGC 3627 7DT coadds (square empty apertures, measured scatter /
-predicted error):
+Check on the NGC 3627 7DT coadds with the 0.17 measurer (lag 3; square empty
+apertures, measured scatter / predicted error):
 
 | band | ρ | 3 px | 5 px | 9 px | 15 px |
 |---|---|---|---|---|---|

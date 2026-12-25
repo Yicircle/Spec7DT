@@ -14,6 +14,14 @@ from Spec7DT.utils.pipeline import ImageProcessingPipeline, execute_pipeline
 from Spec7DT.utils.unit import conversion
 
 
+@pytest.fixture(autouse=True)
+def _cwd_in_tmp(tmp_path, monkeypatch):
+    # The default checkpoint root is ./Spec7DT/runs under the working directory.
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+
 def make_image_set(tmp_path, galaxies=("NGC1",)):
     image_set = GalaxyImageSet(auto_ensure_filters=False)
     for index, galaxy in enumerate(galaxies):
@@ -272,3 +280,15 @@ def test_execute_pipeline_can_resume_from_checkpoint_without_image_set(tmp_path)
 
     assert np.isfinite(captured["image_set"].data["NGC1"]["OBS"]["B"]).all()
     assert resumed_result.attrs["spec7dt_checkpoint_dirs"]["NGC1"] == str(run_dir)
+
+
+def test_default_checkpoint_root_is_under_the_working_directory(tmp_path):
+    image_set = make_image_set(tmp_path, galaxies=("NGC1", "NGC2"))
+    pipeline = ImageProcessingPipeline(image_set, metadata_resolver=object())
+    manager = make_manager(image_set, pipeline)
+    cwd_root = (tmp_path / "cwd" / "Spec7DT" / "runs").resolve()
+    for galaxy in ("NGC1", "NGC2"):
+        root = Path(manager.output_dirs[galaxy])
+        assert cwd_root in root.parents
+        assert root.name == galaxy
+    assert not (tmp_path / "NGC1" / "Spec7DT").exists()

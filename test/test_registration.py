@@ -161,7 +161,7 @@ class TestRegisterImageSet(unittest.TestCase):
 
             fake_swarp = FakeSwarp()
             with mock.patch.object(Register, "swarp", side_effect=fake_swarp):
-                run_dirs = Register.register_image_set(image_set)
+                run_dirs = Register.register_image_set(image_set, work_dir=root)
 
             self.assertEqual(len(fake_swarp.calls), 1)
             entries = fake_swarp.calls[0]["entries"]
@@ -183,7 +183,8 @@ class TestRegisterImageSet(unittest.TestCase):
             self.assertEqual(image_set.data["NGC1"]["7DT"]["m600"].dtype, np.float32)
             np.testing.assert_allclose(image_set.data["NGC1"]["7DT"]["m600"], 11.0)
             np.testing.assert_allclose(image_set.error["NGC1"]["7DT"]["m650"], 10.1)
-            self.assertTrue(image_set.header["NGC1"]["7DT"]["m600"]["TESTREG"])
+            # 0.18: non-WCS cards of the SWarp output are not copied into the product header.
+            self.assertNotIn("TESTREG", image_set.header["NGC1"]["7DT"]["m600"])
 
     def test_registration_reports_each_registered_image(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -195,7 +196,7 @@ class TestRegisterImageSet(unittest.TestCase):
             reporter = mock.Mock()
 
             with mock.patch.object(Register, "swarp", side_effect=fake_swarp):
-                Register.register_image_set(image_set, reporter=reporter)
+                Register.register_image_set(image_set, reporter=reporter, work_dir=root)
 
         reporter.set_target.assert_called_once_with("NGC1 (SWarp: 2 images)")
         self.assertEqual(
@@ -214,8 +215,8 @@ class TestRegisterImageSet(unittest.TestCase):
             fake_swarp = FakeSwarp()
 
             with mock.patch.object(Register, "swarp", side_effect=fake_swarp):
-                first = Register.register_image_set(image_set)["NGC1"]
-                second = Register.register_image_set(image_set)["NGC1"]
+                first = Register.register_image_set(image_set, work_dir=root)["NGC1"]
+                second = Register.register_image_set(image_set, work_dir=root)["NGC1"]
 
             self.assertNotEqual(first, second)
             self.assertTrue(first.is_dir())
@@ -235,7 +236,7 @@ class TestRegisterImageSet(unittest.TestCase):
             fake_swarp = FakeSwarp()
 
             with mock.patch.object(Register, "swarp", side_effect=fake_swarp):
-                run_dirs = Register.register_image_set(image_set)
+                run_dirs = Register.register_image_set(image_set, work_dir=root)
 
             self.assertEqual(set(run_dirs), {"NGC1", "NGC2"})
             self.assertEqual(len(fake_swarp.calls), 2)
@@ -253,7 +254,7 @@ class TestRegisterImageSet(unittest.TestCase):
 
             with mock.patch.object(Register, "swarp", side_effect=fake_swarp):
                 with self.assertRaisesRegex(RuntimeError, "Workspace retained"):
-                    Register.register_image_set(image_set)
+                    Register.register_image_set(image_set, work_dir=root)
 
             run_dir = fake_swarp.calls[0]["run_dir"]
             self.assertTrue((run_dir / "inputs").is_dir())
@@ -458,7 +459,7 @@ class TestWCSNormalization(unittest.TestCase):
 
             fake_swarp = FakeSwarp(offset=0.0)
             with mock.patch.object(Register, "swarp", side_effect=fake_swarp):
-                Register.register_image_set(image_set)
+                Register.register_image_set(image_set, work_dir=root)
 
             for index, _projection in enumerate(projections):
                 observatory = f"OBS{index}"
@@ -574,7 +575,7 @@ class TestSwarpIntegration(unittest.TestCase):
                 overwrite=True,
             )
 
-            run_dir = Register.register_image_set(image_set)["NGC1"]
+            run_dir = Register.register_image_set(image_set, work_dir=root)["NGC1"]
 
             manifest = (run_dir / "NGC1.list").read_text(encoding="utf-8")
             log = (run_dir / "swarp.log").read_text(encoding="utf-8")

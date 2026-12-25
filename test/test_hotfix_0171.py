@@ -681,10 +681,15 @@ class SwarpWorkDirTests(unittest.TestCase):
     def test_run_directory_root(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             source = Path(tmpdir) / "products" / "NGC1-7DT-m650.fits"
-            default = Register._create_run_directory(source, "run1", "NGC 1")
+            system_tmp = Path(tmpdir) / "system-tmp"
+            with mock.patch("Spec7DT.reduction.registration.tempfile.gettempdir",
+                            return_value=str(system_tmp)):
+                default = Register._create_run_directory(source, "run1", "NGC 1")
             chosen = Register._create_run_directory(source, "run1", "NGC 1",
                                                     work_dir=Path(tmpdir) / "work")
-        self.assertEqual(default, Path(tmpdir) / "products" / "SWarp" / "runs" / "run1" / "NGC_1")
+            self.assertFalse((Path(tmpdir) / "products").exists())
+        # 0.18: the default root is the system temporary directory, not the input folder.
+        self.assertEqual(default, system_tmp / "SWarp" / "runs" / "run1" / "NGC_1")
         self.assertEqual(chosen, Path(tmpdir) / "work" / "SWarp" / "runs" / "run1" / "NGC_1")
 
     def test_output_config_validates_and_reaches_step(self):

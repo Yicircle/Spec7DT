@@ -119,16 +119,18 @@ class MeasureSkyCorrelationTests(unittest.TestCase):
 
 
 class BackgroundStepCorrelationTests(unittest.TestCase):
-    def _image(self):
-        return 100.0 + _correlated_field((768, 768), seed=7) + _galaxy((768, 768))
+    def _image(self, size=768):
+        return 100.0 + _correlated_field((size, size), seed=7) + _galaxy((size, size))
 
     def test_7dt_band_gets_measured_rho_and_cards(self):
-        image_set = _subtract(_image_set(self._image(), _header()))
+        # 0.18: max_lag 20 by default; 512-px tiles keep sum(rho) within a few %.
+        image_set = _subtract(_image_set(self._image(1536), _header()))
         self.assertTrue(image_set.has_noise_correlation("G1", "7DT", "B"))
         rho = image_set.get_noise_correlation("G1", "7DT", "B")
-        self.assertAlmostEqual(rho.total(), _expected().total(), delta=0.15)
+        self.assertEqual(rho.rho.shape, (41, 41))
+        self.assertAlmostEqual(rho.total(), _expected().total(), delta=0.3)
         header = image_set.header["G1"]["7DT"]["B"]
-        self.assertEqual(header["RHOSRC"], "SKY-L3")
+        self.assertEqual(header["RHOSRC"], "SKY-L20")
         self.assertAlmostEqual(header["NCORRF3"], max(rho.block_factor(3), 1.0))
         self.assertAlmostEqual(header["NCORRTOT"], rho.total())
 

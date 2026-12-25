@@ -11,7 +11,7 @@ from rich.tree import Tree
 from .utility import Observatories
 from .utility import useful_functions
 from .file_generator import *
-from .reporting import emit_alert
+from .reporting import emit_alert, emit_detail
 from ..plot.plot import DrawGalaxy
 from ..handlers.filter_handler import Filters
 from ..core import CatalogFrame
@@ -116,19 +116,33 @@ class GalaxyImageSet:
         """Most recent pipeline catalog, or ``None`` after image mutation."""
         return self._last_catalog
 
-    def add_image(self, filepath):
+    def add_image(self, filepath, window=None, noise_correlation_files=None):
+        """Add one FITS image and its ``_err`` companion.
+
+        ``window`` (opt-in, 0.18) reads only a sky window of the image plus a
+        margin; see :mod:`Spec7DT.utils.window`.
+
+        ``noise_correlation_files`` gives an ACF or rho FITS file for this
+        image: a path, or a mapping as in
+        :class:`Spec7DT.noise.supply.NoiseCorrelationFiles`. The rho of the
+        image comes from the first available source in the order of
+        :mod:`Spec7DT.noise.supply`.
+        """
         filepath = Path(filepath)
         if not filepath.exists():
             raise FileNotFoundError(f"File {filepath} not found")
 
-        image_data, image_header, product_metadata = self._read_fits_image(
-            filepath,
-            return_product_metadata=True,
-        )
-
-        
         file_name = filepath.stem
         galaxy_name = Parsers._galaxy_name_parser(file_name=file_name)
+        from .window import resolve_window
+
+        image_window = resolve_window(window, galaxy_name) if galaxy_name is not None else None
+        image_data, image_header, product_metadata, window_box = self._read_fits_image(
+            filepath,
+            return_product_metadata=True,
+            window=image_window,
+            return_box=True,
+        )
         best_effort = self.unknown_policy == "best_effort"
         observatory = Parsers._observatory_name_parser(
             file_name=file_name,
@@ -194,6 +208,7 @@ class GalaxyImageSet:
         self._invalidate_last_catalog()
 
         err_name = filepath.with_name(filepath.stem + "_err").with_suffix(filepath.suffix)
+        error_header = None
         if not err_name.exists():
             warnings.warn(
                 f"Error File {err_name} not found. Marking the error map as missing; "
@@ -202,7 +217,7 @@ class GalaxyImageSet:
             self._error[galaxy_name][observatory][band] = None
             self._error_source[galaxy_name][observatory][band] = "missing"
         else:
-            error_data, _ = self._read_fits_image(err_name)
+            error_data, error_header = self._read_fits_image(err_name, box=window_box)
             reason = None
             if np.shape(error_data) != np.shape(image_data):
                 reason = (
@@ -224,16 +239,154 @@ class GalaxyImageSet:
                     header["ERRIGNOR"] = (card, "_err file ignored; error re-estimated")
                 self._error[galaxy_name][observatory][band] = None
                 self._error_source[galaxy_name][observatory][band] = "missing"
-                return
-            self._error[galaxy_name][observatory][band] = error_data
-            self._error_source[galaxy_name][observatory][band] = "file"
+                # An ignored _err file gives neither cards nor rho.
+                error_header = None
+            else:
+                self._error[galaxy_name][observatory][band] = error_data
+                self._error_source[galaxy_name][observatory][band] = "file"
+                band_header = self._header[galaxy_name][observatory][band]
+                if band_header is not None and "S7STEP" not in band_header:
+                    # Noise cards of the _err header (ERR_CHI, NCORRn, BLKRn/BLKBn, ...; item 17).
+                    from ..noise.product_cards import copy_error_file_cards
+
+                    copy_error_file_cards(band_header, error_header, err_name.name)
+        self._supply_noise_correlation(
+            filepath,
+            err_name if error_header is not None else None,
+            error_header,
+            galaxy_name,
+            observatory,
+            band,
+            noise_correlation_files,
+        )
+
+    def _supply_noise_correlation(
+        self,
+        filepath,
+        error_path,
+        error_header,
+        galaxy_name,
+        observatory,
+        band,
+        noise_correlation_files,
+    ):
+        """Steps 2-4 of the rho supply (:mod:`Spec7DT.noise.supply`) for a loaded image.
+
+        Step 1 (the flux file's NOISECOR) ran in :meth:`_restore_noise_correlation`.
+        Spec7DT checkpoints and outputs that already record ``RHOSRC`` are left alone.
+        """
+        from ..noise.provenance import (
+            RHOSRC_KEY,
+            record_rho_source,
+            rho_origin_label,
+            update_rho_processing,
+        )
+        from ..noise.supply import (
+            NOISECOR_MATCH_TOLERANCE,
+            NoiseCorrelationFiles,
+            correlation_difference,
+            fit_error_cards,
+            read_correlation_file,
+        )
+        from .checkpoint import _read_noise_correlation
+
+        header = self._header[galaxy_name][observatory][band]
+        target = f"{galaxy_name}/{observatory}/{band}"
+        if header is not None and "S7STEP" in header:
+            return
+        has_rho = self.has_noise_correlation(galaxy_name, observatory, band)
+        if header is not None and RHOSRC_KEY in header and not has_rho:
+            return
+
+        def store(correlation, source, provenance):
+            self.set_noise_correlation(galaxy_name, observatory, band, correlation)
+            record_rho_source(header, source, provenance=provenance)
+            update_rho_processing(header, correlation)
+
+        # 2. NOISECOR HDU of the _err file.
+        if error_path is not None:
+            try:
+                error_rho, error_noisecor_header = _read_noise_correlation(
+                    error_path, return_header=True
+                )
+            except (OSError, ValueError) as exc:
+                emit_alert(
+                    f"NOISECOR HDU of {Path(error_path).name} could not be read ({exc}); it is ignored",
+                    context=target,
+                    dedupe_key=("noisecor-err-unreadable", str(error_path)),
+                )
+                error_rho = None
+            if error_rho is not None:
+                if has_rho:
+                    current = self.get_noise_correlation(galaxy_name, observatory, band)
+                    difference = correlation_difference(current, error_rho)
+                    if difference > NOISECOR_MATCH_TOLERANCE:
+                        emit_alert(
+                            f"the NOISECOR HDUs of {Path(filepath).name} and "
+                            f"{Path(error_path).name} differ (block factors by up to "
+                            f"{100 * difference:.2g} %); the flux file's is used",
+                            context=target,
+                            dedupe_key=("noisecor-err-differs", target),
+                        )
+                else:
+                    store(error_rho, "NOISECOR-ERR", rho_origin_label(error_rho.source))
+                    from ..noise.product_cards import copy_noisecor_cards
+
+                    copy_noisecor_cards(header, error_noisecor_header)
+                    has_rho = True
+
+        # 3. ACF / rho file given to the loader.
+        if isinstance(noise_correlation_files, (str, Path)):
+            acf_path = Path(noise_correlation_files).expanduser()
+        elif noise_correlation_files:
+            owned = not isinstance(noise_correlation_files, NoiseCorrelationFiles)
+            if owned:
+                noise_correlation_files = NoiseCorrelationFiles(noise_correlation_files)
+            acf_path = noise_correlation_files.lookup(filepath, galaxy_name, observatory, band)
+            if owned:
+                # A mapping given to add_image itself: report keys that do not fit this image.
+                noise_correlation_files.report_unused()
+        else:
+            acf_path = None
+        if acf_path is not None:
+            if has_rho:
+                emit_alert(
+                    f"noise_correlation_files: {acf_path.name} is not used, because the band "
+                    f"already has a rho (RHOSRC={header.get(RHOSRC_KEY) if header is not None else '?'}), "
+                    "which comes first. To use the file instead, give it with "
+                    "image_set.set_noise_correlation(...) after loading",
+                    context=target,
+                    dedupe_key=("acf-file-not-used", target),
+                )
+            else:
+                try:
+                    correlation, _ = read_correlation_file(acf_path)
+                except (OSError, ValueError) as exc:
+                    emit_alert(
+                        f"noise_correlation_files: {acf_path} could not be read ({exc}); it is ignored",
+                        context=target,
+                        dedupe_key=("acf-file-unreadable", str(acf_path)),
+                    )
+                else:
+                    store(correlation, "ACF-FILE", acf_path.name)
+                    emit_detail(
+                        f"Noise correlation {target}: from {acf_path.name} "
+                        f"({correlation.rho.shape[0]} px, sum(rho)={correlation.total():.3f})"
+                    )
+                    has_rho = True
+
+        # 4. Fit to the NCORRn cards of the _err header.
+        if not has_rho and error_header is not None:
+            fitted, provenance = fit_error_cards(error_header, target, Path(error_path).name)
+            if fitted is not None:
+                store(fitted, "NCORR-FIT", provenance)
 
     def _restore_noise_correlation(self, filepath, galaxy_name, observatory, band):
         """Restore the rho of a Spec7DT checkpoint/output FITS (``NOISECOR`` HDU), if any."""
         from .checkpoint import _read_noise_correlation
 
         try:
-            correlation = _read_noise_correlation(filepath)
+            correlation, noisecor_header = _read_noise_correlation(filepath, return_header=True)
         except (OSError, ValueError) as exc:
             emit_alert(
                 f"NOISECOR HDU could not be read ({exc}); noise treated as white",
@@ -255,6 +408,10 @@ class GalaxyImageSet:
                 header, "NOISECOR", provenance=rho_origin_label(correlation.source), replace=False
             )
             update_rho_processing(header, correlation)
+            # Provenance cards of the HDU (NCDEF, NCSUM, NCCODE, ...; design item 17).
+            from ..noise.product_cards import copy_noisecor_cards
+
+            copy_noisecor_cards(header, noisecor_header)
 
     def add_array(
         self,
@@ -344,11 +501,58 @@ class GalaxyImageSet:
         self._invalidate_last_catalog()
 
     @classmethod
-    def _read_fits_image(cls, filepath, *, return_product_metadata=False):
+    def _read_fits_image(
+        cls,
+        filepath,
+        *,
+        return_product_metadata=False,
+        window=None,
+        box=None,
+        return_box=False,
+    ):
+        """Read the image HDU of ``filepath`` as float32.
+
+        ``window`` (an ``ImageWindow``) reads only the pixel box covering it;
+        ``box`` = ``((y0, y1, x0, x1), original_shape)`` reads a given box, and
+        is ignored when the file's shape differs from ``original_shape`` (the
+        caller's shape check then reports the mismatch). With ``return_box``
+        the applied box (or ``None``) is returned last.
+        """
+        from .window import cut_header
+
+        applied = None
         with fits.open(filepath) as hdul:
             image_index, image_hdu = cls._find_image_hdu(hdul, filepath)
-            image_data = np.array(image_hdu.data, dtype=np.float32)
             image_header = cls._merge_primary_and_image_headers(hdul[0].header, image_hdu.header)
+            shape = tuple(int(value) for value in image_hdu.shape)
+            pixel_box = None
+            if len(shape) == 2:
+                if box is not None:
+                    candidate, original_shape = box
+                    if tuple(original_shape) == shape:
+                        pixel_box = tuple(candidate)
+                elif window is not None:
+                    pixel_box = window.pixel_box(image_header, shape)
+                    if pixel_box is None:
+                        emit_alert(
+                            "the requested window does not overlap this image; "
+                            "the whole image is read",
+                            context=str(filepath),
+                            dedupe_key=("window-no-overlap", str(filepath)),
+                        )
+            if pixel_box is not None and pixel_box == (0, shape[0], 0, shape[1]):
+                pixel_box = None
+            if pixel_box is not None:
+                y0, y1, x0, x1 = pixel_box
+                image_data = np.array(image_hdu.section[y0:y1, x0:x1], dtype=np.float32)
+                image_header = cut_header(image_header, pixel_box, shape)
+                applied = (pixel_box, shape)
+                emit_detail(
+                    f"{Path(filepath).name}: read window {image_header['WINDOW']} "
+                    f"of {shape[0]}x{shape[1]} px"
+                )
+            else:
+                image_data = np.array(image_hdu.data, dtype=np.float32)
             if return_product_metadata:
                 from ..psf.products import infer_product_metadata
 
@@ -358,9 +562,12 @@ class GalaxyImageSet:
                     image_index,
                     image_header,
                 )
+        result = (image_data, image_header)
         if return_product_metadata:
-            return image_data, image_header, product_metadata
-        return image_data, image_header
+            result += (product_metadata,)
+        if return_box:
+            result += (applied,)
+        return result
 
     @classmethod
     def _find_image_hdu(cls, hdul, filepath):
@@ -1163,11 +1370,18 @@ class ImageQuery():
     def __init__(self):
         pass    
                 
-    def queryImages(self, dir, galaxy_name=None, band=None):
+    def queryImages(self, dir, galaxy_name=None, band=None, window=None,
+                    noise_correlation_files=None):
         """
         Query images from a directory based on galaxy names and bands.
         Returns a GalaxyImageSet object containing the queried images.
+        ``window`` (opt-in) reads only a sky window; see :mod:`Spec7DT.utils.window`.
+        ``noise_correlation_files`` maps images to ACF/rho files
+        (:class:`Spec7DT.noise.supply.NoiseCorrelationFiles`).
         """
+        from ..noise.supply import NoiseCorrelationFiles
+
+        correlation_files = NoiseCorrelationFiles(noise_correlation_files)
         image_set = GalaxyImageSet()
         dir_path = Path(dir).parent
         file_pattern = Path(dir).name if Path(dir).name.endswith('.fits') else "*.fits"
@@ -1185,7 +1399,9 @@ class ImageQuery():
             if _is_auxiliary_image(fits_file):
                 continue
             try:
-                image_set.add_image(fits_file)
+                image_set.add_image(
+                    fits_file, window=window, noise_correlation_files=correlation_files
+                )
             except DuplicateImageError as exc:
                 for key, paths in exc.collisions.items():
                     collisions.setdefault(key, set()).update(paths)
@@ -1200,7 +1416,8 @@ class ImageQuery():
                 )
         if collisions:
             raise DuplicateImageError(collisions)
-                    
+        correlation_files.report_unused()
+
         return image_set
 
     @classmethod
@@ -1275,7 +1492,20 @@ class ImageQuery():
         return image_set
 
     @classmethod
-    def queryAllImages(cls, dir):
+    def queryAllImages(cls, dir, window=None, noise_correlation_files=None):
+        """Load every image matching the glob ``dir`` (``_err``/``_flags`` companions skipped).
+
+        ``window`` (opt-in, 0.18) reads only a sky window plus a 2' margin, e.g.
+        ``window=ImageQuery.querySpherexCube(...)`` to cut 7DT frames to the cube's field.
+
+        ``noise_correlation_files`` (0.18) maps images to ACF or rho FITS files,
+        e.g. ``{"NGC3627-7DT-m500": "m500_coadd_acf.fits"}``; see
+        :class:`Spec7DT.noise.supply.NoiseCorrelationFiles`. A file is used
+        only when the image has no NOISECOR HDU (flux or ``_err`` file).
+        """
+        from ..noise.supply import NoiseCorrelationFiles
+
+        correlation_files = NoiseCorrelationFiles(noise_correlation_files)
         image_set = GalaxyImageSet()
         
         if not isinstance(dir, str):
@@ -1286,7 +1516,9 @@ class ImageQuery():
             if _is_auxiliary_image(file):
                 continue
             try:
-                image_set.add_image(file)
+                image_set.add_image(
+                    file, window=window, noise_correlation_files=correlation_files
+                )
             except DuplicateImageError as exc:
                 for key, paths in exc.collisions.items():
                     collisions.setdefault(key, set()).update(paths)
@@ -1296,5 +1528,6 @@ class ImageQuery():
                 _alert_skipped_cube(file)
         if collisions:
             raise DuplicateImageError(collisions)
-            
+        correlation_files.report_unused()
+
         return image_set

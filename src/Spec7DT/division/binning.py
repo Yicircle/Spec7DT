@@ -3,7 +3,8 @@ import re
 import numpy as np
 from astropy.wcs import WCS
 from ..utils.utility import useful_functions
-from ..utils.reporting import emit_alert
+from ..utils.reporting import emit_alert, emit_detail
+from ..utils.unit import INVALID_ERROR_FILL
 
 _NCORR_KEY = re.compile(r"^NCORR(?:F\d+|SC|TOT)$")
 
@@ -179,6 +180,21 @@ class Bin:
             noise_factor = correlated_noise_factor(im_header, bin_size, target)
         if noise_factor is not None:
             binned_err = binned_err * np.float32(np.sqrt(noise_factor))
+        # Strict validity (0.18, P3): a bin with any invalid native pixel is invalid.
+        # Its flux stays the sum of the valid pixels (invalid ones carry 0), and a
+        # finite error is raised to the fill value; a NaN error stays NaN.
+        invalid_bins = cls.invalid_bins(image_data, error_data, binned_y, binned_x)
+        n_invalid_bins = int(np.count_nonzero(invalid_bins))
+        if n_invalid_bins:
+            binned_err = np.array(binned_err, dtype=np.float32, copy=True)
+            raise_error = invalid_bins & np.isfinite(binned_err)
+            binned_err[raise_error] = np.maximum(
+                binned_err[raise_error], np.float32(INVALID_ERROR_FILL)
+            )
+            emit_detail(
+                f"Binning {target} ({bin_size}x{bin_size}): {n_invalid_bins} bins contain "
+                "invalid pixels and are marked invalid"
+            )
         wcs_out = cls.binned_wcs(WCS(im_header), bin_size)
         
         header_clean = im_header.copy()
@@ -212,6 +228,7 @@ class Bin:
         updated_header = useful_functions.update_header(header_clean, wcs_out.to_header())
         updated_header["NAXIS1"] = binned_x
         updated_header["NAXIS2"] = binned_y
+        updated_header["NBININV"] = (n_invalid_bins, "Bins with an invalid native pixel")
         if correlation is not None and bin_size > 1:
             # Cards for the binned grid (the native-pixel cards were removed above).
             store_noise_correlation(
@@ -237,6 +254,22 @@ class Bin:
 
         return wcs_out
         
+    @staticmethod
+    def invalid_bins(image, error, bin_y, bin_x):
+        """Bins holding a native pixel with non-finite flux or error, error <= 0 or the fill."""
+        image = np.asarray(image)
+        error = np.asarray(error)
+        with np.errstate(invalid="ignore"):
+            invalid = (
+                ~np.isfinite(image)
+                | ~np.isfinite(error)
+                | ~(error > 0)
+                | (error >= INVALID_ERROR_FILL)
+            )
+        return invalid.reshape(
+            bin_y, image.shape[0] // bin_y, bin_x, image.shape[1] // bin_x
+        ).any(axis=(1, 3))
+
     def binning(image, bin_x, bin_y):
         return image.reshape(bin_x, image.shape[0] // bin_x, bin_y, image.shape[1] // bin_y).sum(3).sum(1)
 

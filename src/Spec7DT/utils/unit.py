@@ -179,17 +179,35 @@ class conversion:
         try:
             # All functions now have standardized signature
             convert_im, convert_err = conversion_func(image_data, header, band), conversion_func(error_data, header, band)
-            # Pixels without a valid measurement keep zero flux but receive the
-            # invalid-error fill value (the Gaia-mask convention), so a bin that
-            # touches one can never report a small error.
-            invalid = ~np.isfinite(convert_im) | ~np.isfinite(convert_err)
-            convert_im = np.nan_to_num(convert_im, nan=0.0)
+            # Pixels without a valid measurement get zero flux and the invalid-error
+            # fill value (the Gaia-mask convention), so a bin that touches one can
+            # never report a small error. Invalid: non-finite flux or error, or an
+            # error <= 0 (0.18, P3: pixels SWarp left at 0 +- 0 count here too).
+            convert_im = np.asarray(convert_im)
+            convert_err = np.asarray(convert_err)
+            with np.errstate(invalid="ignore"):
+                nonpositive = np.isfinite(convert_err) & ~(convert_err > 0)
+                invalid = ~np.isfinite(convert_im) | ~np.isfinite(convert_err) | nonpositive
+            convert_im = np.where(invalid, 0.0, convert_im)
             convert_err = np.where(invalid, INVALID_ERROR_FILL, convert_err)
-            
+            target = f"{galaxy_name}/{observatory}/{band}"
+            n_nonpositive = int(np.count_nonzero(nonpositive))
+            if n_nonpositive:
+                emit_alert(
+                    f"{n_nonpositive} pixels have a finite error <= 0; they are treated as "
+                    f"invalid (flux 0, error {INVALID_ERROR_FILL:g})",
+                    context=target,
+                    dedupe_key=f"unit.error_nonpositive.{target}",
+                )
+
             image_set.update_data(convert_im.astype(np.float32), galaxy_name, observatory, band)
             image_set.update_error(convert_err.astype(np.float32), galaxy_name, observatory, band)
             updated_header = header.copy()
             updated_header["BUNIT"] = ("mJy", "Spec7DT flux density unit")
+            updated_header["NINVALID"] = (
+                int(np.count_nonzero(invalid)), "Invalid pixels (flux 0, error fill)"
+            )
+            updated_header["NERRLE0"] = (n_nonpositive, "Invalid pixels with a finite error <= 0")
             for card_key, card in zero_point_cards.items():
                 updated_header[card_key] = card
             update_header = getattr(image_set, "update_header", None)

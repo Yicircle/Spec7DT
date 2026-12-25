@@ -197,12 +197,23 @@ background_config = {"mode_by_observatory": {"SPHEREx": "auto"}}  # opt out
 
 ## Registration (SWarp)
 
-The default SWarp configuration (`RESAMPLING_TYPE NEAREST`, `CENTER_TYPE ALL`,
-`PIXELSCALE_TYPE MAX`) leaves SPHEREx unresampled only when the SPHEREx field
-contains every other image and has the largest pixel. Otherwise SPHEREx can be
-shifted by up to 0.5 output pixel or resampled to another pixel scale, and its
-PSF and noise-correlation metadata no longer describe the registered image.
-Spec7DT checks every homogenized SPHEREx band after registration and warns if
-the registered grid or pixel values differ from the imported ones. Trim the
-other images to the SPHEREx footprint, or make SPHEREx the coarsest image, to
-avoid this.
+Since 0.18 the SWarp output grid is the native grid of the homogenized cube
+(WCS and size, written to `coadd.head` in the SWarp workspace). The SPHEREx
+planes are copied unchanged, and only the other images are resampled onto
+that grid. The registration check then records "native grid preserved
+(integer offset 0, 0)" for every plane.
+
+- An image coarser than the cube (e.g. Herschel) sets the grid instead. The
+  SPHEREx planes are then resampled, and one alert per galaxy says so.
+- With several cubes on different grids, the first cube's grid is used, and
+  one alert names the planes that are resampled.
+
+Before 0.18, SWarp chose the grid itself (`CENTER_TYPE ALL`, `PIXELSCALE_TYPE
+MAX`). It could shift SPHEREx by up to 0.5 output pixel, and the check only
+warned. Spec7DT still checks every homogenized SPHEREx band after
+registration, and alerts if the grid or the pixel values changed when they
+should not have.
+
+The field of a cube is not always 293 px. A final `trim_size` larger than the
+registered field is reduced to the largest size that fits every band, with an
+alert.

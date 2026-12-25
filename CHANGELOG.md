@@ -4,6 +4,173 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [Unreleased] — 0.18.0
+
+### Changed (results)
+- Effective gain for estimated error maps: EGAIN is used as the coadd's
+  effective gain, without frame scaling, when the header says so. This is the
+  case for `GAINTYPE = 'EFFECTIVE'`, `EGAINEFF = T`, or an EGAIN comment
+  containing "effective"; PHANGS-7DT products have the comment "Effective
+  EGAIN for coadded image".
+  - A positive `GAINEFF` card is used directly.
+  - A `GAIN` card that disagrees with such an EGAIN gives a warning, and EGAIN
+    is kept.
+  - `GAINSRC` records the origin of the gain.
+  - For PHANGS-7DT products without `_err`, bright-pixel Poisson errors were
+    0.22–0.29× the product's in 0.17.
+- SWarp registration no longer copies the non-WCS cards of SWarp's output
+  (GAIN, EXPTIME, SATURATE, SOFT*, …) into the product header. Only the WCS
+  and NAXIS cards change.
+- Sky measurement of the pixel noise correlation (`measure_sky_noise_correlation`):
+  - It now masks the extended galaxy and subtracts a plane per tile. 0.17
+    subtracted a 33-px local mean, which removed correlated power.
+  - Lags are summed by FFT, and the tile size adapts to small images.
+  - It refuses with a reason when there is too little sky (3 tiles and
+    `100 (2L+1)²` pixels needed), when the bias correction is unstable, or
+    when the result is unphysical.
+  - `ErrorModelConfig.correlation_max_lag` defaults to 20 (was 3), so
+    measured bands record `RHOSRC = 'SKY-L20'`.
+  - On the 20 NGC3627 7DT bands, 16×16 block factors are within −8.6…−0.1 %
+    of the product NOISECOR, and sum(ρ) within −11…+8 %. 0.17 was 34–63 %
+    low in the 16×16 block factor.
+- Rho supply order on loading (`Spec7DT.noise.supply`):
+  1. flux NOISECOR;
+  2. `_err` NOISECOR (`NOISECOR-ERR`; an alert if both exist and differ);
+  3. ACF file (`ACF-FILE`);
+  4. fit to the `_err` NCORRn cards (`NCORR-FIT`);
+  5. sky measurement;
+  6. white.
+
+  PHANGS-7DT bands without NOISECOR (e.g. NGC0253) now get a fitted rho
+  instead of a sky measurement.
+- SWarp output grid (P4). With a PSF-homogenized SPHEREx cube in the set, the
+  output grid is the cube's native grid, written to `coadd.head`. The cube
+  planes are copied unchanged, and only the other images are resampled.
+  - 0.17 let SWarp choose a grid offset by up to half a pixel, which moved
+    the cube contents by about 3″, or smoothed them by +7–9.5 % in FWHM.
+  - An image coarser than the cube (e.g. Herschel) sets the grid instead.
+    The cube planes are then resampled, with one alert per galaxy.
+  - Several cubes on different grids: the first cube's grid is used, with
+    one alert.
+  - `coadd.head` is kept with the SWarp manifest and log.
+- Final trim (P4): a `trim_size` larger than the registered field around the
+  galaxy centre is reduced to the largest size that fits every band, with one
+  alert per galaxy, instead of raising `ValueError`. `TRIMREQ` records the
+  requested size.
+- Invalid pixels stay invalid through registration, binning and the catalogue
+  (P3, strict). In 0.17 SWarp wrote 0 ± 0 where no valid input fell and filled
+  partly covered pixels with the mean of the valid part. The S/N mask then passed
+  0 ± 0, and the calibration floor turned a zero statistical error into
+  `f_sys |F|`.
+  - A pixel is invalid when its flux or error is not finite or its error is
+    ≤ 0. For PHANGS-7DT this is the `_err` NaN of `ERRNAN = 'weight<=0'`,
+    including 146–210 px per band whose flux is not 0. Without `_err`, the
+    estimated error map is 0 where the flux is exactly 0, so those pixels are
+    invalid too.
+  - PSF convolution counts a zero error as missing support, like NaN.
+  - Registration: inputs with invalid pixels also send a 0/1 validity map
+    through SWarp, listed after all images. Output pixels that are not wholly
+    valid input are NaN in flux and error: validity below 1, zero SWarp weight,
+    or corners outside the input array (geometric check, for every input).
+    `REGVALID` lists the checks; `NREGINV` counts the NaN pixels.
+  - Unit conversion: invalid pixels get flux 0 and error 999, as NaN did
+    before. An error ≤ 0 raises an alert. New cards `NINVALID` and `NERRLE0`.
+  - Binning: a bin with any invalid native pixel is invalid; its error is
+    raised to ≥ 999 (NaN stays NaN). Its flux stays the sum of the valid
+    pixels. New card `NBININV`.
+  - Catalogue: invalid entries are NaN before the S/N mask and the floor, with
+    one alert per galaxy. The counts are in
+    `df.attrs["spec7dt_invalid_pixels"]`.
+  - Total rows sum the remaining entries as before. One alert per galaxy names
+    the bands that lost pixels.
+- Background mesh limit (P1.5, `mode='auto'`, all observatories). When
+  neither a constant nor a plane passes, the extended source at the image
+  centre is detected (2σ on a block-averaged copy). A mesh whose box is
+  smaller than its extent is no longer considered; the candidate list gives
+  the reason.
+  - A selected mesh raises an alert with the fraction of the galaxy light
+    inside the 2σ isophote that it removes. The sky under the galaxy is taken
+    from the mesh beyond the galaxy's reach (quadratic surface). On synthetic
+    galaxies the estimate is 1–4 points above the true loss, so it errs high.
+  - New cards `BKGEXT` (galaxy extent, yx px) and `BKGLOS` (that fraction).
+  - NGC3627 7DT products keep a constant background (full frames and the
+    cube field), so their results do not change.
+
+### Changed
+- The SWarp workspace defaults to the system temporary directory (`$TMPDIR`)
+  instead of the first input's folder. Successful runs still keep the
+  manifest and log; failed runs keep everything.
+- Checkpoints (`save_checkpoints=True`) default to `./Spec7DT/runs/<run>`
+  under the current working directory instead of the first input's folder.
+- SWarp `NTHREADS` follows `OMP_NUM_THREADS`. When that is unset, the
+  `default.swarp` value (16) is used. `Register.swarp(nthreads=)` overrides
+  both.
+- Safe PSF kernel step (`SafePointSpreadFunction.prepare`) is faster, with the
+  same kernels and the same target width:
+  - Bands whose PSF and pixel sampling are identical (e.g. the planes of a
+    PSF-homogenized cube) share one kernel solve. Each band still gets its own
+    copy of the kernel and metrics.
+  - A target-width trial starts with the band that failed the previous trial
+    and stops at its first failure, also during bisection. The error message
+    says that bands after the first failure were not evaluated.
+  - Kernel solves run in up to `SafePSFConfig.kernel_workers` (default 4)
+    forked processes once one solve takes ≥ 1 s. Where `fork` is not
+    available, or a worker dies, the solves continue serially with a detail
+    message. `kernel_workers=1` keeps everything in one process.
+  - NGC3627 (98 cube planes + 20 7DT bands with winged PSF models): 123 s
+    serial, 37 s with 4 workers, identical kernels.
+
+### Added
+- Opt-in sky window for large images:
+  `ImageQuery.queryAllImages(..., window=...)`, also for `queryImages` and
+  `GalaxyImageSet.add_image`.
+  - `window` accepts an `ImageWindow` (`ImageWindow.box(center, size)`), a
+    `{galaxy: ImageWindow}` mapping, or an image set such as a SPHEREx cube,
+    whose field is then used per galaxy.
+  - Only the window plus a 2′ margin is read, through a memory-mapped
+    section. The `_err` file is cut to the same box.
+  - The cut image records `WINDOW` and `WINORIG`.
+  - For NGC3627 m500 with the psf_v5 cube field, 4033×4033 of 6800×10200 px
+    are read.
+- Noise information of the product is kept. Before 0.18 the `_err` header
+  and the NOISECOR provenance cards were dropped.
+  - From the `_err` header: ERR_CHI, ERR_NPIX, ERR_RSKY, SIG_SKY, ERRTYPE,
+    ERRDEF, ERRNAN, ACF_SRC, ACF_FILE, ACF_C00, FLUXMAP, PRODVER, NCORRn,
+    BLKRn and BLKBn are copied to the band header with an `[_err]` comment.
+    `ERRFILE` and `ERRHIST` record the file name and its first HISTORY line.
+    Nothing is copied when the `_err` file is missing or ignored.
+  - From the NOISECOR HDU: NCDEF, NCLAGMAX, NCSUM and NCCODE are copied.
+    Its ACF_SRC, ACF_FILE, ACF_C00 and PRODVER become NCACFSRC, NCACFFIL,
+    NCACFC00 and NCPRDVER. `NCHIST` keeps its first HISTORY line.
+  - The cards describe the product on its native grid. PSF matching,
+    registration and binning do not update them.
+  - They are saved in checkpoints. The catalogue error model stores them
+    per band as `product_noise`, in `df.attrs` and as a JSON column of
+    `<GAL>_ERRMODEL`.
+- `noise_correlation_files` argument of `ImageQuery.queryAllImages`,
+  `queryImages` and `GalaxyImageSet.add_image`. It gives ACF or rho FITS
+  files per image, keyed by path, file name, stem, `(galaxy, observatory,
+  band)` or `'galaxy/observatory/band'`. Unmatched keys, unreadable files, and
+  files shadowed by a NOISECOR all raise alerts. The checkpoint manifest is
+  unchanged.
+- `Spec7DT.noise.correlation.fit_block_factors`: an isotropic rho fitted to
+  block factors (NCORRn cards). It reproduces the NGC3627 NOISECOR block
+  factors within 3.3 % for n ≤ 16.
+- Opt-in stacked empirical PSF: `SafePSFConfig(empirical_method="stack")`
+  (`Spec7DT.psf.stack.build_stacked_epsf`). The default stays `"mixture"`.
+  - Up to 100 unsaturated stars are stacked out to `stack_radius_arcsec`
+    (30″). Each stamp gets an annulus background and a mask for neighbours
+    brighter than 10 % of the star; stamps with a masked core are rejected.
+  - The stack is normalized to 1 inside `ee_normalization_radius_arcsec`
+    (25″).
+  - The result is checked against the stars' own growth curves at 9″ and 12″
+    (`stack_growth_tolerance`, 0.3 %). If the check fails or there are fewer
+    than `min_stars` (20) stars, the mixture model is used, and the reason is recorded.
+  - Source `empirical-stack`; star count and growth-curve differences are in
+    the PSF provenance.
+  - NGC3627 m500: 100 stars, FWHM 1.71″ (header SEEING 1.75″), growth-curve
+    differences +0.09 % at 9″ and 12″.
+
 ## [0.17.1] — 2026-12-25
 
 0.17.0 on PyPI is to be yanked: its wheel has no bundled filter curves.

@@ -23,6 +23,8 @@ class ErrorModelConfig:
         Resampled coadds such as 7DT (SWarp LANCZOS3) are correlated; assuming
         white noise under-estimates aperture and binned errors by about 25%.
     correlation_max_lag: largest lag (pixels) measured; larger lags are taken as zero.
+        Default 20 since 0.18, like the PHANGS-7DT NOISECOR (3 in 0.17, which
+        under-estimated 16x16 block factors by 34-63 %).
     correlated_totals: use the propagated pixel correlation for integrated (total) errors.
     systematic_errors: add systematic/calibration terms to catalogue ``_err`` columns.
     """
@@ -35,7 +37,7 @@ class ErrorModelConfig:
     correlated_totals: bool = True
     systematic_errors: bool = True
     measure_correlation: tuple[str, ...] | bool = ("7DT",)
-    correlation_max_lag: int = 3
+    correlation_max_lag: int = 20
 
     def __post_init__(self):
         for name in ("poisson", "measure_correlation"):

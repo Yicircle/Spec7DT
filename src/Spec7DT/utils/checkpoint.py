@@ -190,15 +190,24 @@ def _noise_correlation_hdu(correlation):
     return hdu
 
 
-def _read_noise_correlation(path):
-    """NoiseCorrelation stored in a checkpoint science FITS, or ``None``."""
+def _read_noise_correlation(path, *, return_header=False):
+    """NoiseCorrelation stored in a checkpoint science FITS, or ``None``.
+
+    With ``return_header`` the NOISECOR HDU header is returned too
+    (``(None, None)`` when there is no such HDU).
+    """
     from ..noise.correlation import NoiseCorrelation
 
     with fits.open(path) as hdul:
         if NOISE_CORRELATION_EXTNAME not in hdul:
-            return None
+            return (None, None) if return_header else None
         hdu = hdul[NOISE_CORRELATION_EXTNAME]
-        return NoiseCorrelation.from_map(hdu.data, str(hdu.header.get("NCSRC", "checkpoint")))
+        correlation = NoiseCorrelation.from_map(
+            hdu.data, str(hdu.header.get("NCSRC", "checkpoint"))
+        )
+        if return_header:
+            return correlation, hdu.header.copy()
+        return correlation
 
 
 def _checkpoint_spherex_psf_builds(image_set, root, settings):
@@ -278,19 +287,14 @@ class CheckpointManager:
         roots = {}
         automatic_candidates = {}
         explicit_base = None if checkpoint_dir is None else Path(checkpoint_dir).expanduser().resolve()
+        # Default: ./Spec7DT/runs/<run> under the current working directory, so input
+        # folders are never written to (Spec7DT <= 0.17 used the first input's folder).
+        default_root = Path.cwd().resolve() / "Spec7DT" / "runs" / run_id
         for galaxy in galaxies:
             if explicit_base is not None:
                 root = explicit_base / run_id / _safe_component(galaxy)
             else:
-                paths = []
-                for bands in image_set.files.get(galaxy, {}).values():
-                    paths.extend(Path(path).expanduser().resolve() for path in bands.values())
-                if not paths:
-                    raise ValueError(
-                        f"No source path is available for {galaxy}; set checkpoint_dir explicitly"
-                    )
-                representative = sorted(paths, key=lambda item: str(item))[0]
-                root = representative.parent / "Spec7DT" / "runs" / run_id
+                root = default_root
             automatic_candidates.setdefault(str(root), []).append(galaxy)
             roots[galaxy] = root
 

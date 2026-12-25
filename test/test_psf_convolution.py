@@ -661,11 +661,14 @@ def test_runtime_gpu_failure_downgrades_all_remaining_calls_once():
     np.testing.assert_allclose(first, second)
 
 
-def test_final_trim_rejects_partial_coverage():
+def test_final_trim_larger_than_the_field_is_fitted_with_an_alert():
+    # 0.18 (design 9(d)): a trim larger than the registered field is reduced to
+    # the largest size that fits, with an alert, instead of failing.
     image_set = SyntheticImageSet()
     image_set.add("OBS", "band", scale=1.0, psf=3.0, size=21)
 
-    with pytest.raises(ValueError, match="Final trim size.*G1/OBS/band"):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         Register.trim(
             image_set.data["G1"]["OBS"]["band"],
             image_set.header["G1"]["OBS"]["band"],
@@ -677,6 +680,12 @@ def test_final_trim_rejects_partial_coverage():
             trim_size=(30, 30),
             metadata_resolver=FixedResolver(),
         )
+
+    shape = image_set.data["G1"]["OBS"]["band"].shape
+    assert shape[0] <= 21 and shape[1] <= 21 and min(shape) >= 19
+    assert image_set.header["G1"]["OBS"]["band"]["TRIMREQ"] == "(30, 30)"
+    messages = [str(item.message) for item in caught]
+    assert any("larger than the registered field" in message for message in messages)
 
 
 def test_pipeline_inserts_pretrim_before_convolution_and_registration():

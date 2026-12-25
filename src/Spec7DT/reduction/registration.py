@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import re
 import shlex
 import shutil
@@ -42,6 +43,15 @@ class _StagedTarget:
     target: _ImageTarget
     image_path: Path
     error_path: Path | None
+    # 0/1 map of valid input pixels, staged only when some pixel is invalid (0.18, P3).
+    validity_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class _OutputGrid:
+    header: fits.Header
+    note: str
+    resampled_products: tuple
 
 
 @dataclass(frozen=True)
@@ -79,8 +89,8 @@ class Register:
         per galaxy. Existing files in sibling or legacy SWarp directories are never
         scanned, selected, renamed, or deleted. The workspace is
         ``<work_dir>/SWarp/runs/<run>/<galaxy>``; without ``work_dir`` it is created
-        next to the galaxy's first input image (Spec7DT <= 0.17.0 behaviour), which
-        must then be writable.
+        under the system temporary directory (``$TMPDIR``), so input folders are
+        never written to. Spec7DT <= 0.17 used the first input image's folder.
 
         Returns
         -------
@@ -112,7 +122,13 @@ class Register:
             input_dir.mkdir()
             resample_dir.mkdir()
 
+            head_path = run_dir / "coadd.head"
             try:
+                grid = cls._output_grid(image_set, targets)
+                if grid is not None:
+                    # SWarp takes the output grid from <output stem>.head (0.18, P4).
+                    grid.header.totextfile(head_path, endcard=True, overwrite=False)
+                    emit_detail(f"SWarp output grid for {galaxy}: {grid.note}")
                 staged_targets = cls._stage_targets(targets, input_dir)
                 cls._write_manifest(staged_targets, manifest_path, run_dir)
                 cls.swarp(
@@ -131,6 +147,7 @@ class Register:
                     image_set,
                     registered_targets,
                     reporter=reporter,
+                    expected_resampled=() if grid is None else grid.resampled_products,
                 )
             except Exception as exc:
                 raise RuntimeError(
@@ -138,7 +155,10 @@ class Register:
                     f"Workspace retained at {run_dir}: {exc}"
                 ) from exc
             else:
-                cls._cleanup_successful_run(run_dir, manifest_path, log_path)
+                cls._cleanup_successful_run(
+                    run_dir, manifest_path, log_path, head_path if grid is not None else None
+                )
+                emit_detail(f"SWarp manifest and log for {galaxy} kept in {run_dir}")
 
         return run_directories
 
@@ -188,6 +208,107 @@ class Register:
 
         return targets_by_galaxy
 
+    # Images coarser than the cube by more than this fraction set the output grid.
+    _COARSER_TOLERANCE = 0.01
+
+    @staticmethod
+    def _pixel_scale_arcsec(header) -> float:
+        scales = proj_plane_pixel_scales(WCS(header, relax=True).celestial)
+        return float(np.mean(np.abs(scales)) * 3600.0)
+
+    @classmethod
+    def _same_grid(cls, first: _ImageTarget, second: _ImageTarget) -> bool:
+        if np.shape(first.data) != np.shape(second.data):
+            return False
+        try:
+            ny, nx = np.shape(first.data)
+            probe_x = np.array([0.0, nx - 1.0, 0.0, nx - 1.0])
+            probe_y = np.array([0.0, 0.0, ny - 1.0, ny - 1.0])
+            world = WCS(first.header, relax=True).celestial.pixel_to_world_values(probe_x, probe_y)
+            x, y = WCS(second.header, relax=True).celestial.world_to_pixel_values(*world)
+        except Exception:
+            return False
+        return bool(np.max(np.hypot(x - probe_x, y - probe_y)) < 1e-3)
+
+    @classmethod
+    def _output_grid(cls, image_set, targets: list[_ImageTarget]) -> _OutputGrid | None:
+        """Output grid that SWarp must use (Spec7DT 0.18, P4), or ``None`` for SWarp's own.
+
+        With a product that must keep its native grid (a PSF-homogenized SPHEREx
+        cube, ``registration_check='unresampled'``) the output grid is that
+        product's grid (WCS and size), so its planes are copied unchanged:
+
+        - several cubes on different grids: the first cube's grid; the others are
+          resampled (one alert per galaxy);
+        - an image coarser than the cube (e.g. Herschel): the coarsest image's
+          grid, and the cube planes are resampled (one alert per galaxy).
+
+        Without such a product SWarp chooses the grid as before (all inputs,
+        largest pixel scale).
+        """
+        products = [t for t in targets if cls._is_unresampled_product(image_set, t)]
+        if not products:
+            return None
+        galaxy = targets[0].galaxy
+        reference = products[0]
+        others = [t for t in products[1:] if not cls._same_grid(reference, t)]
+        resampled = {(t.galaxy, t.observatory, t.band) for t in others}
+        try:
+            reference_scale = cls._pixel_scale_arcsec(reference.header)
+            coarser = []
+            product_ids = {id(t) for t in products}
+            for target in targets:
+                if id(target) in product_ids:
+                    continue
+                scale = cls._pixel_scale_arcsec(target.header)
+                if scale > reference_scale * (1.0 + cls._COARSER_TOLERANCE):
+                    coarser.append((scale, target))
+        except Exception as exc:
+            raise ValueError(f"pixel scales of {galaxy} could not be read ({exc})") from exc
+        if coarser:
+            scale, grid_target = max(coarser, key=lambda item: item[0])
+            resampled = {(t.galaxy, t.observatory, t.band) for t in products}
+            emit_alert(
+                f"{grid_target.observatory}/{grid_target.band} ({scale:.3g}\"/px) is coarser than "
+                f"the {reference.observatory} cube ({reference_scale:.3g}\"/px), so the output "
+                f"grid follows {grid_target.observatory}/{grid_target.band} and the "
+                f"{len(products)} cube plane(s) are resampled. Their PSF metadata then no longer "
+                "describes the registered images exactly",
+                context=str(galaxy),
+                dedupe_key=("registration-grid-coarser", str(galaxy)),
+            )
+            note = (
+                f"locked to {grid_target.observatory}/{grid_target.band} "
+                f"({scale:.4g}\"/px, coarser than the cube)"
+            )
+        else:
+            grid_target = reference
+            if others:
+                emit_alert(
+                    f"{len(others)} cube plane(s) are on another grid than "
+                    f"{reference.observatory}/{reference.band}: "
+                    f"{', '.join(f'{t.observatory}/{t.band}' for t in others[:5])}"
+                    f"{' ...' if len(others) > 5 else ''}. The output grid follows the first "
+                    "cube, so those planes are resampled and their PSF metadata no longer "
+                    "describes the registered images exactly",
+                    context=str(galaxy),
+                    dedupe_key=("registration-grid-cubes", str(galaxy)),
+                )
+            note = (
+                f"locked to the native grid of {reference.observatory}/{reference.band} "
+                f"({reference_scale:.4g}\"/px)"
+            )
+        ny, nx = cls._validate_2d_shape(np.shape(grid_target.data), f"grid of {galaxy}")
+        header = cls._canonical_celestial_header(grid_target.header, f"grid of {galaxy}")
+        header["NAXIS"] = 2
+        header["NAXIS1"] = int(nx)
+        header["NAXIS2"] = int(ny)
+        return _OutputGrid(
+            header=header,
+            note=f"{note}, {nx}x{ny} px",
+            resampled_products=tuple(sorted(resampled)),
+        )
+
     @staticmethod
     def _new_run_id() -> str:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -197,7 +318,7 @@ class Register:
     def _create_run_directory(
         cls, source_path: Path, run_id: str, galaxy: str, work_dir=None
     ) -> Path:
-        root = Path(work_dir).expanduser() if work_dir is not None else source_path.parent
+        root = Path(work_dir).expanduser() if work_dir is not None else Path(tempfile.gettempdir())
         run_dir = (
             root
             / "SWarp"
@@ -245,15 +366,32 @@ class Register:
                 error_path = input_dir / f"{stage_stem}_err.fits"
                 fits.writeto(error_path, error_data, target.header, overwrite=False)
 
+            validity_path = None
+            valid = cls._valid_input_pixels(image_data, target.error)
+            if not valid.all():
+                validity_path = input_dir / f"{stage_stem}_valid.fits"
+                fits.writeto(validity_path, valid.astype(np.uint8), target.header, overwrite=False)
+
             staged_targets.append(
                 _StagedTarget(
                     target=target,
                     image_path=image_path,
                     error_path=error_path,
+                    validity_path=validity_path,
                 )
             )
 
         return staged_targets
+
+    @staticmethod
+    def _valid_input_pixels(data, error=None) -> np.ndarray:
+        """Finite flux, and a finite positive error where an error map exists (0.18, P3)."""
+        valid = np.isfinite(np.asarray(data))
+        if error is not None:
+            error = np.asarray(error)
+            with np.errstate(invalid="ignore"):
+                valid &= np.isfinite(error) & (error > 0)
+        return valid
 
     @staticmethod
     def _write_manifest(
@@ -266,6 +404,11 @@ class Register:
             manifest_lines.append(staged.image_path.relative_to(run_dir).as_posix())
             if staged.error_path is not None:
                 manifest_lines.append(staged.error_path.relative_to(run_dir).as_posix())
+        # Validity maps go last: SWarp takes its automatic oversampling from the
+        # first image, and the science/error prefix stays as in 0.17.
+        for staged in staged_targets:
+            if staged.validity_path is not None:
+                manifest_lines.append(staged.validity_path.relative_to(run_dir).as_posix())
         manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
 
     @classmethod
@@ -287,6 +430,8 @@ class Register:
             expected_outputs.append(image_output)
             if error_output is not None:
                 expected_outputs.append(error_output)
+            if staged.validity_path is not None:
+                expected_outputs.append(cls._resampled_path(staged.validity_path, resample_dir))
 
         missing_outputs = [path for path in expected_outputs if not path.is_file()]
         if missing_outputs:
@@ -319,6 +464,15 @@ class Register:
                         f"{staged.target.galaxy}/{staged.target.observatory}/{staged.target.band}"
                     )
 
+            registered_data, registered_error, updated_header = cls._restore_invalid_pixels(
+                staged,
+                resample_dir,
+                registered_header,
+                registered_data,
+                registered_error,
+                updated_header,
+            )
+
             registered_targets.append(
                 _RegisteredTarget(
                     target=staged.target,
@@ -329,6 +483,141 @@ class Register:
             )
 
         return registered_targets
+
+    # SWarp quantises a resampled 0/1 map in steps of at least 1/144; this only
+    # absorbs float error.
+    _VALID_FRACTION_TOLERANCE = 1.0e-3
+    # Corners of an output pixel may lie this far (output pixels) outside the input.
+    _FOOTPRINT_TOLERANCE_PIXELS = 1.0e-3
+
+    @classmethod
+    def _restore_invalid_pixels(
+        cls, staged, resample_dir, registered_header, data, error, header
+    ):
+        """NaN where an output pixel is not wholly made of valid input (0.18, P3).
+
+        SWarp writes 0 (flux and error) where no valid input falls, and fills an
+        output pixel that is only partly covered (holes or the input's edge) with
+        the mean of the valid part. Strict validity marks invalid:
+
+        - pixels whose resampled validity map (``_valid``) is below 1, for inputs
+          with invalid pixels (interior holes);
+        - pixels with zero SWarp weight, where the weight maps exist;
+        - pixels not wholly inside the input array's footprint (geometric check),
+          which covers the input's edge for every input.
+        """
+        target = staged.target
+        invalid = np.zeros(data.shape, dtype=bool)
+        methods = ["footprint"]
+        if staged.validity_path is not None:
+            validity_output = cls._resampled_path(staged.validity_path, resample_dir)
+            fraction = fits.getdata(validity_output).astype(np.float64)
+            if fraction.shape != data.shape:
+                raise RuntimeError(
+                    "Registered validity map and science image have different shapes for "
+                    f"{target.galaxy}/{target.observatory}/{target.band}"
+                )
+            validity_header = fits.getheader(validity_output)
+            fraction /= float(validity_header.get("FLASCALE", 1.0)) * float(
+                validity_header.get("FLXSCALE", 1.0)
+            )
+            with np.errstate(invalid="ignore"):
+                invalid |= ~(fraction >= 1.0 - cls._VALID_FRACTION_TOLERANCE)
+            methods.insert(0, "validity-map")
+        for path in (staged.image_path, staged.error_path):
+            if path is None:
+                continue
+            weight_output = cls._resampled_path(path, resample_dir)
+            weight_output = weight_output.with_name(
+                weight_output.name.replace(".resamp.fits", ".resamp.weight.fits")
+            )
+            if weight_output.is_file():
+                weight = fits.getdata(weight_output)
+                if weight.shape == data.shape:
+                    invalid |= ~(weight > 0)
+                    if "weight" not in methods:
+                        methods.append("weight")
+        invalid |= ~cls._footprint_inside(
+            target.header, np.shape(target.data), registered_header, data.shape
+        )
+
+        count = int(np.count_nonzero(invalid))
+        if count:
+            data = data.copy()
+            data[invalid] = np.nan
+            if error is not None:
+                error = error.copy()
+                error[invalid] = np.nan
+        header = header.copy()
+        header["REGVALID"] = ("+".join(methods), "Spec7DT invalid-pixel checks after SWarp")
+        header["NREGINV"] = (count, "Pixels set to NaN after SWarp (invalid input)")
+        emit_detail(
+            f"SWarp registration {target.galaxy}/{target.observatory}/{target.band}: "
+            f"{count} output pixels are NaN ({'+'.join(methods)})"
+        )
+        return data, error, header
+
+    @classmethod
+    def _footprint_inside(cls, input_header, input_shape, output_header, output_shape):
+        """Output pixels whose four corners lie inside the input array (convex footprint).
+
+        The input array's edge is mapped to output pixel coordinates, and each
+        horizontal line of output pixel corners is intersected with it.
+        """
+        ny_in, nx_in = (int(v) for v in input_shape[-2:])
+        ny, nx = (int(v) for v in output_shape[-2:])
+        input_wcs = WCS(input_header, relax=True).celestial
+        output_wcs = WCS(output_header, relax=True).celestial
+
+        def edge(n):
+            return np.linspace(-0.5, n - 0.5, min(n, 512) + 1)
+
+        xs, ys = edge(nx_in), edge(ny_in)
+        bx = np.concatenate(
+            [xs, np.full(ys.size, nx_in - 0.5), xs[::-1], np.full(ys.size, -0.5)]
+        )
+        by = np.concatenate(
+            [np.full(xs.size, -0.5), ys, np.full(xs.size, ny_in - 0.5), ys[::-1]]
+        )
+        world = input_wcs.pixel_to_world_values(bx, by)
+        ox, oy = output_wcs.world_to_pixel_values(*world)
+        ox, oy = np.asarray(ox, dtype=float), np.asarray(oy, dtype=float)
+        if not (np.all(np.isfinite(ox)) and np.all(np.isfinite(oy))):
+            return np.ones((ny, nx), dtype=bool)
+
+        tolerance = cls._FOOTPRINT_TOLERANCE_PIXELS
+        x0, y0, x1, y1 = ox[:-1], oy[:-1], ox[1:], oy[1:]
+        # Corner line k lies at y = k - 0.5 (k = 0 .. ny).
+        k_low = np.ceil(np.minimum(y0, y1) + 0.5 - tolerance).astype(int)
+        k_high = np.floor(np.maximum(y0, y1) + 0.5 + tolerance).astype(int)
+        k_low, k_high = np.maximum(k_low, 0), np.minimum(k_high, ny)
+        counts = np.maximum(k_high - k_low + 1, 0)
+        low = np.full(ny + 1, np.inf)
+        high = np.full(ny + 1, -np.inf)
+        if counts.sum():
+            segment = np.repeat(np.arange(x0.size), counts)
+            offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+            line = k_low[segment] + offsets
+            dy = (y1 - y0)[segment]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                t = np.where(dy != 0, (line - 0.5 - y0[segment]) / dy, 0.0)
+            t = np.clip(t, 0.0, 1.0)
+            x = x0[segment] + t * (x1 - x0)[segment]
+            np.minimum.at(low, line, x)
+            np.maximum.at(high, line, x)
+            # Horizontal segments on a corner line contribute both end points.
+            flat = (np.abs(y1 - y0) <= tolerance)
+            for x_end in (x0[flat], x1[flat]):
+                lines = np.rint(y0[flat] + 0.5).astype(int)
+                keep = (lines >= 0) & (lines <= ny) & (np.abs(y0[flat] + 0.5 - lines) <= tolerance)
+                np.minimum.at(low, lines[keep], x_end[keep])
+                np.maximum.at(high, lines[keep], x_end[keep])
+        first = np.ceil(low + 0.5 - tolerance)
+        last = np.floor(high - 0.5 + tolerance)
+        first_row = np.maximum(first[:-1], first[1:])
+        last_row = np.minimum(last[:-1], last[1:])
+        columns = np.arange(nx)
+        return (columns[None, :] >= first_row[:, None]) & (columns[None, :] <= last_row[:, None])
 
     @staticmethod
     def _resampled_path(input_path: Path, resample_dir: Path) -> Path:
@@ -345,11 +634,15 @@ class Register:
     ) -> fits.Header:
         if shape is None:
             shape = (registered_header.get("NAXIS2"), registered_header.get("NAXIS1"))
+        # Only the WCS and NAXIS cards come from SWarp. Its other cards (GAIN, EXPTIME,
+        # SATURATE, SOFT*, ...) describe the resampling run, not the product, and
+        # would overwrite the original values (Spec7DT <= 0.17 copied them).
         return cls._replace_celestial_wcs(
             original_header,
             registered_header,
             shape=shape,
             context=context,
+            copy_metadata=False,
         )
 
     @classmethod
@@ -361,14 +654,22 @@ class Register:
         shape,
         context: str,
         target_coord: SkyCoord | None = None,
+        copy_metadata: bool = True,
     ) -> fits.Header:
-        """Replace all celestial WCS cards while preserving non-WCS metadata."""
+        """Replace all celestial WCS cards while preserving non-WCS metadata.
+
+        With ``copy_metadata`` the non-WCS cards of ``authoritative_header`` are
+        also copied (overwriting ``base_header`` values).
+        """
         normalized_shape = cls._validate_2d_shape(shape, context)
         canonical_wcs = cls._canonical_celestial_header(authoritative_header, context)
 
         base_metadata = cls._without_wcs_cards(base_header)
-        authoritative_metadata = cls._without_wcs_cards(authoritative_header)
-        updated_header = useful_functions.update_header(base_metadata, authoritative_metadata)
+        if copy_metadata:
+            authoritative_metadata = cls._without_wcs_cards(authoritative_header)
+            updated_header = useful_functions.update_header(base_metadata, authoritative_metadata)
+        else:
+            updated_header = base_metadata
         updated_header.update(canonical_wcs)
         for key in list(updated_header.keys()):
             if re.fullmatch(r"NAXIS\d+", str(key).strip().upper()):
@@ -489,10 +790,16 @@ class Register:
         image_set,
         registered_targets: list[_RegisteredTarget],
         reporter=None,
+        expected_resampled=(),
     ) -> None:
+        expected_resampled = set(expected_resampled)
         for registered in registered_targets:
             target = registered.target
-            Register._audit_unresampled(image_set, registered)
+            Register._audit_unresampled(
+                image_set,
+                registered,
+                expected=(target.galaxy, target.observatory, target.band) in expected_resampled,
+            )
             registered = Register._propagate_noise_correlation(image_set, registered)
             image_set.update_data(
                 registered.data,
@@ -597,14 +904,8 @@ class Register:
         return _RegisteredTarget(target=target, data=registered.data, header=header, error=error)
 
     @staticmethod
-    def _audit_unresampled(image_set, registered) -> None:
-        """Warn when a product that must keep its native grid was resampled.
-
-        Products opt in with ``provenance['registration_check'] == 'unresampled'``
-        (for example PSF-homogenized cubes, whose PSF and noise correlation are
-        only valid on the imported pixel grid).
-        """
-        target = registered.target
+    def _is_unresampled_product(image_set, target) -> bool:
+        """Whether the product must keep its native grid (``registration_check='unresampled'``)."""
         product = (
             getattr(image_set, "product_metadata", {})
             .get(target.galaxy, {})
@@ -612,11 +913,25 @@ class Register:
             .get(target.band)
         )
         if product is None:
-            return
+            return False
         provenance = getattr(product, "provenance", None)
         if provenance is None and isinstance(product, dict):
             provenance = product.get("provenance")
-        if dict(provenance or {}).get("registration_check") != "unresampled":
+        return dict(provenance or {}).get("registration_check") == "unresampled"
+
+    @staticmethod
+    def _audit_unresampled(image_set, registered, expected=False) -> None:
+        """Warn when a product that must keep its native grid was resampled.
+
+        Products opt in with ``provenance['registration_check'] == 'unresampled'``
+        (for example PSF-homogenized cubes, whose PSF and noise correlation are
+        only valid on the imported pixel grid). ``expected`` marks products that
+        the output grid resamples on purpose (a coarser image, or a second cube
+        on another grid); they were reported once per galaxy, so a problem is
+        only a detail here.
+        """
+        target = registered.target
+        if not Register._is_unresampled_product(image_set, target):
             return
         label = f"{target.galaxy}/{target.observatory}/{target.band}"
         reg = np.asarray(registered.data)
@@ -669,14 +984,16 @@ class Register:
                             f"registered pixel values differ from the imported ones "
                             f"(max relative difference {difference:.3g})"
                         )
-        if problems:
+        if problems and expected:
+            emit_detail(f"Registration check {label}: resampled as planned ({'; '.join(problems)})")
+        elif problems:
             emit_alert(
                 "registration resampled a product that must keep its native grid: "
                 + "; ".join(problems)
                 + ". Its PSF metadata no longer describes the registered image, and the "
                 "smoothing of a same-scale sub-pixel resample is NOT included in its noise "
-                "correlation or error map. This is a known limitation of the 0.17 SWarp "
-                "output grid, which is not locked to the product grid.",
+                "correlation or error map. The SWarp output grid is locked to the product "
+                "grid since 0.18, so this should not happen; please report it.",
                 context=label,
                 dedupe_key=("registration-unresampled", label),
             )
@@ -687,8 +1004,12 @@ class Register:
             )
 
     @staticmethod
-    def _cleanup_successful_run(run_dir: Path, manifest_path: Path, log_path: Path) -> None:
+    def _cleanup_successful_run(
+        run_dir: Path, manifest_path: Path, log_path: Path, head_path: Path | None = None
+    ) -> None:
         retained_paths = {manifest_path, log_path}
+        if head_path is not None:
+            retained_paths.add(head_path)
         try:
             for path in run_dir.iterdir():
                 if path in retained_paths:
@@ -703,6 +1024,26 @@ class Register:
                 f"{run_dir}: {exc}"
             )
 
+    @staticmethod
+    def _swarp_threads(nthreads=None):
+        """``nthreads`` if given, else ``OMP_NUM_THREADS``; ``None`` keeps the config value."""
+        value = nthreads if nthreads is not None else os.environ.get("OMP_NUM_THREADS")
+        if value is None:
+            return None
+        text = str(value).strip().split(",")[0].strip()
+        try:
+            count = int(text)
+        except ValueError:
+            if nthreads is not None:
+                raise ValueError(f"nthreads must be a positive integer, got {nthreads!r}") from None
+            emit_detail(f"OMP_NUM_THREADS={value!r} is not an integer; SWarp uses default.swarp NTHREADS")
+            return None
+        if count < 1:
+            if nthreads is not None:
+                raise ValueError(f"nthreads must be a positive integer, got {nthreads!r}")
+            return None
+        return count
+
     @classmethod
     def swarp(
         cls,
@@ -711,8 +1052,13 @@ class Register:
         dump_dir=None,
         resample_dir=None,
         log_file=None,
+        nthreads=None,
     ):
-        """Execute SWarp with either an input manifest or a list of filenames."""
+        """Execute SWarp with either an input manifest or a list of filenames.
+
+        ``nthreads`` sets SWarp ``NTHREADS``; by default it follows ``OMP_NUM_THREADS``
+        and, when that is unset, the value in ``default.swarp``.
+        """
         if isinstance(input_list, (str, Path)):
             manifest = str(input_list)
             input_argument = manifest if manifest.startswith("@") else f"@{manifest}"
@@ -770,6 +1116,9 @@ class Register:
                 "-RESAMPLE_DIR",
                 resample_argument,
             ]
+            threads = cls._swarp_threads(nthreads)
+            if threads is not None:
+                command += ["-NTHREADS", str(threads)]
 
             command_text = shlex.join(command)
             with log_file.open("w", encoding="utf-8") as log:
@@ -961,26 +1310,127 @@ class Register:
         )
 
         target_name = f"{galaxy_name}/{observatory}/{band}"
+        size = cls._fitted_trim_size(image_set, galaxy_name, trim_size, center_coord)
         try:
             trim_image, trim_header, trim_error, _ = cls._trim_sky_with_info(
                 image=image_data,
                 header=header,
                 error=error_data,
                 skycoord=center_coord,
-                size=trim_size,
+                size=size,
                 mode="strict",
                 context=f"final trim for {target_name}",
             )
         except (PartialOverlapError, NoOverlapError) as exc:
             raise ValueError(
-                f"Final trim size {trim_size} is not fully covered for {target_name}; "
+                f"Final trim size {size} is not fully covered for {target_name}; "
                 f"registered image shape is {np.shape(image_data)}"
             ) from exc
+        trim_header[cls._TRIM_REQUEST_KEY] = (
+            cls._trim_request_text(trim_size), "Requested final trim size"
+        )
 
         image_set.update_data(trim_image, galaxy_name, observatory, band)
         image_set.update_header(trim_header, galaxy_name, observatory, band)
         if error_data is not None:
             image_set.update_error(trim_error, galaxy_name, observatory, band)
+
+    _TRIM_REQUEST_KEY = "TRIMREQ"
+
+    @staticmethod
+    def _trim_request_text(trim_size) -> str:
+        return str(trim_size)[:68]
+
+    @staticmethod
+    def _trim_shape_pixels(trim_size, header) -> tuple[int, int]:
+        """``(ny, nx)`` in pixels of a Cutout2D size (pixels or angles)."""
+        if isinstance(trim_size, u.Quantity):
+            sides = [trim_size, trim_size] if trim_size.isscalar else list(trim_size)
+        elif isinstance(trim_size, (tuple, list, np.ndarray)):
+            sides = list(trim_size)
+        else:
+            sides = [trim_size, trim_size]
+        if len(sides) == 1:
+            sides = sides * 2
+        scales = None
+        shape = []
+        for axis, side in enumerate(sides[:2]):
+            if isinstance(side, u.Quantity) and side.unit != u.pixel:
+                if scales is None:
+                    scales = proj_plane_pixel_scales(WCS(header, relax=True).celestial) * u.deg
+                # Cutout2D order is (ny, nx); pixel scales are (x, y).
+                scale = scales[1 - axis]
+                shape.append(int(np.round((side / scale).decompose().value)))
+            else:
+                value = side.value if isinstance(side, u.Quantity) else side
+                shape.append(int(np.round(float(value))))
+        return shape[0], shape[1]
+
+    @staticmethod
+    def _largest_strict_side(length, center, requested) -> int:
+        """Largest side <= ``requested`` of a strict cutout centred on ``center`` (0-based)."""
+        from astropy.nddata.utils import overlap_slices
+
+        side = int(min(requested, length))
+        while side > 0:
+            try:
+                overlap_slices((int(length),), (side,), (float(center),), mode="strict")
+                return side
+            except (PartialOverlapError, NoOverlapError, ValueError):
+                side -= 1
+        return 0
+
+    @classmethod
+    def _fitted_trim_size(cls, image_set, galaxy_name, trim_size, center_coord):
+        """``trim_size``, or the largest common size that fits every band (P4, 9(d)).
+
+        All bands of a galaxy get the same size. A requested size larger than
+        the registered field around the galaxy centre is reduced, with one alert
+        per galaxy, instead of failing (the field of a SPHEREx cube is not always
+        293 px).
+        """
+        request = cls._trim_request_text(trim_size)
+        bands = [
+            (observatory, band, data, image_set.header[galaxy_name][observatory][band])
+            for observatory, items in image_set.data.get(galaxy_name, {}).items()
+            for band, data in items.items()
+        ]
+        # Bands already trimmed in this step fix the size for the others.
+        for _, _, data, header in bands:
+            if header is not None and header.get(cls._TRIM_REQUEST_KEY) == request:
+                if np.shape(data) != cls._trim_shape_pixels(trim_size, header):
+                    return tuple(int(v) for v in np.shape(data))
+                return trim_size
+        requested = None
+        fitted = None
+        for observatory, band, data, header in bands:
+            if header is None or data is None:
+                continue
+            ny, nx = np.shape(data)
+            if requested is None:
+                requested = cls._trim_shape_pixels(trim_size, header)
+                fitted = list(requested)
+            try:
+                x, y = WCS(header, relax=True).celestial.world_to_pixel(center_coord)
+            except Exception:
+                continue
+            fitted[0] = min(fitted[0], cls._largest_strict_side(ny, float(y), requested[0]))
+            fitted[1] = min(fitted[1], cls._largest_strict_side(nx, float(x), requested[1]))
+        if requested is None or tuple(fitted) == tuple(requested):
+            return trim_size
+        if min(fitted) <= 0:
+            raise ValueError(
+                f"Final trim for {galaxy_name}: the galaxy centre is outside the registered "
+                "field of at least one band"
+            )
+        emit_alert(
+            f"final trim {requested[0]}x{requested[1]} px is larger than the registered field "
+            f"around the galaxy centre; every band is trimmed to {fitted[0]}x{fitted[1]} px, "
+            "the largest size that fits",
+            context=str(galaxy_name),
+            dedupe_key=("trim-fitted", str(galaxy_name), request),
+        )
+        return (int(fitted[0]), int(fitted[1]))
 
     @classmethod
     def trim_sky(

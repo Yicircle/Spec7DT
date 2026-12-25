@@ -17,8 +17,10 @@ from ..noise.calibration import calibration_floor, normalize_observatory
 from ..noise.config import ErrorModelConfig
 from ..noise.correlation import NoiseCorrelation, region_variance
 from ..noise.provenance import rho_source_from_header
+from ..noise.product_cards import product_noise_cards
 from .reporting import emit_alert
 from .spherex_cube import parse_syscorr, syscorr_problems
+from .unit import INVALID_ERROR_FILL
 
 
 _PIXEL_ID_PATTERN = re.compile(r"^(?P<galaxy>.+)_(?P<pixel>\d+)$")
@@ -30,6 +32,9 @@ _DRILL_METADATA_SCHEMA_VERSION = 1
 # Catalogue error model (design section 3). The metadata dict travels in
 # ``df.attrs[ERROR_MODEL_KEY]`` and ``CatalogFrame.filter_metadata[ERROR_MODEL_KEY]``.
 ERROR_MODEL_KEY = "spec7dt_error_model"
+# ``df.attrs[INVALID_PIXELS_KEY]``: per galaxy and flux column, the number of
+# catalogue entries set to NaN because the pixel was invalid (0.18, P3).
+INVALID_PIXELS_KEY = "spec7dt_invalid_pixels"
 # ``df.attrs[EXTINCTION_KEY]``: Galactic extinction status per galaxy and band,
 # ``{galaxy: {"<obs>.<band>": {"EXTCORR": ..., "EXTEBV": ..., "EXTMAP": ..., "EXTAMAG": ...}}}``.
 EXTINCTION_KEY = "spec7dt_extinction"
@@ -106,6 +111,7 @@ class inputGenerator:
         galaxy_frames = []
         ordered_data_columns = []
         galaxy_models = {}
+        invalid_counts = {}
 
         for galaxy, observatories in image_set.data.items():
             data_dict = {}
@@ -174,6 +180,22 @@ class inputGenerator:
                 local_df = local_df.loc[flux_cut].copy()
 
                 for flux_column, error_column in column_pairs:
+                    # Invalid pixels (0.18, P3) become NaN before the S/N mask and
+                    # the floor, which would pass 0 +- 0 and give err = f_sys |F|.
+                    flux = local_df[flux_column].to_numpy(dtype=np.float64)
+                    stat = local_df[error_column].to_numpy(dtype=np.float64)
+                    with np.errstate(invalid="ignore"):
+                        bad = (
+                            ~np.isfinite(flux)
+                            | ~np.isfinite(stat)
+                            | ~(stat > 0)
+                            | (stat >= INVALID_ERROR_FILL)
+                        )
+                    if bad.any():
+                        local_df.loc[bad, [flux_column, error_column]] = np.nan
+                        invalid_counts.setdefault(str(galaxy), {})[flux_column] = (
+                            int(np.count_nonzero(bad)), int(bad.size)
+                        )
                     # S/N mask on the statistical error only.
                     mask = local_df[error_column] > 0.5 * local_df[flux_column]
                     local_df.loc[mask, [flux_column, error_column]] = np.nan
@@ -216,7 +238,32 @@ class inputGenerator:
         extinction = extinction_metadata(image_set)
         if extinction:
             df.attrs[EXTINCTION_KEY] = extinction
+        if invalid_counts:
+            df.attrs[INVALID_PIXELS_KEY] = _report_invalid_entries(invalid_counts, column_names)
         return df
+
+
+def _report_invalid_entries(invalid_counts, column_names):
+    """``df.attrs[INVALID_PIXELS_KEY]`` and one alert per galaxy (0.18, P3)."""
+    record = {}
+    for galaxy, columns in invalid_counts.items():
+        entries = {}
+        for column, (count, rows) in columns.items():
+            name = column_names.get(column, column)
+            entries[name] = {"invalid": count, "rows": rows}
+        record[galaxy] = entries
+        listed = ", ".join(
+            f"{name} {value['invalid']} ({100.0 * value['invalid'] / max(1, value['rows']):.2g} %)"
+            for name, value in sorted(entries.items(), key=lambda item: -item[1]["invalid"])[:8]
+        )
+        more = ", ..." if len(entries) > 8 else ""
+        emit_alert(
+            f"{len(entries)} bands have invalid pixels (no valid data, or a bin "
+            f"touching one); those catalogue entries are NaN: {listed}{more}",
+            context=f"catalogue {galaxy}",
+            dedupe_key=("catalogue-invalid-pixels", galaxy),
+        )
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -352,8 +399,9 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
     Returns a JSON-serialisable dict with ``observatory``, ``band``,
     ``f_sys_plane`` (independent between bands), ``f_sys_group`` (common to all
     bands of ``group``), ``group``, ``detector``, ``rho`` (nested list),
-    ``rho_total``, ``rho_source``/``rho_reason`` (the band's RHOSRC/RHOWHY cards)
-    and ``fraction_source``.
+    ``rho_total``, ``rho_source``/``rho_reason`` (the band's RHOSRC/RHOWHY cards),
+    ``fraction_source`` and ``product_noise`` (noise cards of the product's
+    ``_err`` header and NOISECOR HDU, :mod:`Spec7DT.noise.product_cards`).
     """
     config = ErrorModelConfig.from_value(config)
     header = _image_tree_value(image_set, "header", galaxy, observatory, band)
@@ -391,6 +439,7 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
         **rho_source_from_header(header),
         "fraction_source": str(source),
         **zero_point,
+        "product_noise": product_noise_cards(header),
     }
 
 
@@ -632,6 +681,8 @@ def _error_model_hdus(error_model, galaxies, filter_columns):
                 "zp_used": _nan_if_none(band_model.get("zp_used")),
                 "ezp_key": str(band_model.get("ezp_key") or ""),
                 "ezp_used": _nan_if_none(band_model.get("ezp_used")),
+                # _err / NOISECOR cards of the product ("{}" when none; Spec7DT 0.18).
+                "product_noise": json.dumps(band_model.get("product_noise") or {}),
             })
         if not rows:
             continue
@@ -704,6 +755,7 @@ def read_catalog_error_model(path):
                     "fraction_source": str(row["fraction_source"]),
                     **_rho_source_from_row(row, table.colnames),
                     **_zero_point_from_row(row, table.colnames),
+                    **_product_noise_from_row(row, table.colnames),
                 }
             galaxies[str(hdu.header["EMGAL"])] = {
                 "shape": [int(hdu.header["EMNY"]), int(hdu.header["EMNX"])],
@@ -721,6 +773,18 @@ def _rho_source_from_row(row, colnames):
         value = str(row[name]).strip() if name in colnames else ""
         values[name] = value or None
     return values
+
+
+def _product_noise_from_row(row, colnames):
+    """product_noise of an ERRMODEL row (column absent before 0.18)."""
+    if "product_noise" not in colnames:
+        return {}
+    text = str(row["product_noise"]).strip()
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        value = {}
+    return {"product_noise": value if isinstance(value, dict) else {}}
 
 
 def _galaxy_error_model(error_model, galaxy):
@@ -882,6 +946,7 @@ def add_total_flux_rows(
                 total_row[column] = float(np.nansum(values))
 
         total_rows.append(total_row)
+        _report_total_invalid(df.attrs.get(INVALID_PIXELS_KEY), galaxy, numeric_columns)
 
     if unmodelled_errors:
         listed = ", ".join(
@@ -907,6 +972,27 @@ def add_total_flux_rows(
             model if isinstance(model, ErrorModelMetadata) else ErrorModelMetadata(model)
         )
     return df_return
+
+
+def _report_total_invalid(invalid_pixels, galaxy, columns):
+    """Alert when a Total row sums bands over different pixel sets (0.18, P3)."""
+    entries = dict((invalid_pixels or {}).get(galaxy) or {})
+    entries = {name: value for name, value in entries.items() if name in columns}
+    if not entries:
+        return
+    listed = ", ".join(
+        f"{name} {value['invalid']} px "
+        f"(valid {100.0 * (1.0 - value['invalid'] / max(1, value['rows'])):.3g} %)"
+        for name, value in sorted(entries.items(), key=lambda item: -item[1]["invalid"])[:8]
+    )
+    more = ", ..." if len(entries) > 8 else ""
+    emit_alert(
+        f"the Total row sums {len(entries)} bands without their invalid pixels, so those "
+        f"bands cover fewer pixels than the others and the Total colours are biased: "
+        f"{listed}{more}",
+        context=f"add_total_flux_rows {galaxy}",
+        dedupe_key=("total-rows-invalid", galaxy),
+    )
 
 
 def concat_catalogs(catalogs, **concat_kwargs) -> pd.DataFrame:
