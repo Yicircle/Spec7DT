@@ -4,7 +4,7 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
-## [Unreleased] — 0.18.2
+## [0.18.2] — 2026-12-26
 
 ### Fixed
 - A relative `swarp_work_dir` (`PipelineOutputConfig`, or `work_dir` of
