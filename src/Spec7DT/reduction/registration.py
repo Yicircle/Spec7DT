@@ -91,6 +91,7 @@ class Register:
         ``<work_dir>/SWarp/runs/<run>/<galaxy>``; without ``work_dir`` it is created
         under the system temporary directory (``$TMPDIR``), so input folders are
         never written to. Spec7DT <= 0.17 used the first input image's folder.
+        A relative ``work_dir`` is taken from the current directory (0.18.2).
 
         Returns
         -------
@@ -319,6 +320,9 @@ class Register:
         cls, source_path: Path, run_id: str, galaxy: str, work_dir=None
     ) -> Path:
         root = Path(work_dir).expanduser() if work_dir is not None else Path(tempfile.gettempdir())
+        # SWarp runs with the run folder as its working directory, so every path
+        # handed to it must be absolute; a relative work_dir failed in 0.18.1.
+        root = root.resolve()
         run_dir = (
             root
             / "SWarp"

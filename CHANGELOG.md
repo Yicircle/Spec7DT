@@ -4,6 +4,16 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [Unreleased] — 0.18.2
+
+### Fixed
+- A relative `swarp_work_dir` (`PipelineOutputConfig`, or `work_dir` of
+  `Register.register_image_set`) made SWarp fail with "File not found:
+  …/<galaxy>.list". SWarp runs with the run folder as its working directory,
+  and the paths handed to it were relative to the Python working directory.
+  The work folder is now made absolute (from the current directory) before
+  use. SWarp itself is unchanged.
+
 ## [0.18.1] — 2026-12-26
 
 ### Changed (results)

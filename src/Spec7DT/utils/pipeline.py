@@ -27,7 +27,8 @@ class PipelineOutputConfig:
     overwrite: bool = False
     save_checkpoints: bool = False
     checkpoint_dir: str | Path | None = None
-    # SWarp workspace root (None: the system temporary directory, $TMPDIR).
+    # SWarp workspace root (None: the system temporary directory, $TMPDIR); a relative
+    # path is taken from the current directory (0.18.2).
     # Successful runs keep only the manifest and log there; failed runs keep all.
     # Checkpoints (save_checkpoints=True) go to checkpoint_dir, by default
     # ./Spec7DT/runs under the current working directory.
