@@ -266,13 +266,14 @@ filled holes, including pixels whose flux is not 0. Their maskfilled flux
 much too faint. Without `_err`, the estimated error map is 0 where the flux is
 exactly 0, so those pixels are invalid too.
 
-PSF convolution spreads a hole over the kernel. Until 0.18.0.dev0 an output
-pixel was NaN when the hole had any kernel weight at all (`support_tolerance =
-1e-6`). Now the limit is 1 % of the |kernel| weight. Output pixels below it keep
-the convolution of the valid pixels, which is at most 1 % low near the hole. On
-NGC 3627 m500 with a 16.7″ target, the 64 filled holes (159 px) made 529 000
-native pixels NaN before; now only the 86-px saturated star does, with 2 401
-pixels.
+PSF convolution spreads a hole over the kernel. An output pixel is NaN when
+more than 1 % of the |kernel| weight falls on invalid pixels
+(`support_tolerance = 0.01`). Output pixels below it keep the convolution of
+the valid pixels, which is at most 1 % low near the hole. A stricter limit
+(any kernel weight at all, `1e-6`) was tried during 0.18 development. On
+NGC 3627 m500 with a 16.7″ target, the 64 filled holes (159 px) then made
+529 000 native pixels NaN; with 1 % only the 86-px saturated star does, with
+2 401 pixels.
 
 `add_total_flux_rows` sums each band over its remaining entries. A band that
 lost pixels covers fewer pixels than the others; one alert per galaxy names

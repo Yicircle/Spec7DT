@@ -4,7 +4,7 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
-## [Unreleased] — 0.18.0
+## [0.18.0] — 2026-12-26
 
 ### Changed (results)
 - Effective gain for estimated error maps: EGAIN is used as the coadd's
@@ -256,6 +256,20 @@ with the exact Spec7DT version that wrote them.
     the PSF provenance.
   - NGC3627 m500: 100 stars, FWHM 1.71″ (header SEEING 1.75″), growth-curve
     differences +0.09 % at 9″ and 12″.
+
+### Known issues
+- A cube channel reuses an already registered filter curve with the same name
+  (`SPHEREx.m1001`, …) instead of the IRSA channel response, without a
+  warning. Old per-galaxy SPHEREx mosaic curves loaded with
+  `Filters.load_filter` before `querySpherexCube` therefore replace the cube's
+  curves. Do not load such curves together with PSFCOMMON cubes. On NGC3627
+  the old curves differ by up to 1 % in pivot and 10 % in FWHM.
+- Total rows of bands with their own invalid bins (cube holes) are summed
+  without those bins and are low; an alert lists the bands. On NGC3627 the
+  missing light, estimated from the neighbouring channels, exceeds the Total
+  error in 10 of 98 SPHEREx bands (m2399: 44 %).
+- With `psf_wing_model=True` the invalid regions around cube holes grow (see
+  docs/spherex_psfcommon.md).
 
 ## [0.17.1] — 2026-12-25
 
