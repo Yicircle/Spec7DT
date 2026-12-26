@@ -150,6 +150,64 @@ def load_spherex_response(
     return wavelength, response, band
 
 
+# A registered curve with the channel's name is kept when it is the IRSA response
+# itself (same description) or numerically the same curve, e.g. a saved copy.
+_SAME_PIVOT_TOLERANCE = 1e-4
+_SAME_FWHM_TOLERANCE = 1e-3
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz  # numpy < 2.0 has only trapz
+
+
+def _irsa_description(detector: int, subchannel: int) -> str:
+    return (
+        f"IRSA SPHEREx {SPHEREX_CALIBRATION_VERSION} MeanAllPixel "
+        f"SubChannel17 detector {detector} subchannel {subchannel}"
+    )
+
+
+def _pivot_and_fwhm(wavelength, response):
+    """Photon-counting pivot wavelength and FWHM (same units as ``wavelength``)."""
+    wavelength = np.asarray(wavelength, dtype=np.float64)
+    response = np.clip(np.asarray(response, dtype=np.float64), 0.0, None)
+    numerator = _trapezoid(response * wavelength, wavelength)
+    denominator = _trapezoid(response / wavelength, wavelength)
+    pivot = float(np.sqrt(numerator / denominator)) if denominator > 0 else float("nan")
+    above = np.flatnonzero(response >= 0.5 * response.max()) if response.size else []
+    fwhm = float(wavelength[above[-1]] - wavelength[above[0]]) if len(above) else float("nan")
+    return pivot, fwhm
+
+
+def _same_curve(curve, wavelength, response) -> bool:
+    try:
+        other_pivot, other_fwhm = _pivot_and_fwhm(curve.wavelength, curve.response)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    pivot, fwhm = _pivot_and_fwhm(wavelength, response)
+    if not all(np.isfinite(value) and value > 0 for value in (pivot, fwhm, other_pivot, other_fwhm)):
+        return False
+    return (
+        abs(other_pivot - pivot) <= _SAME_PIVOT_TOLERANCE * pivot
+        and abs(other_fwhm - fwhm) <= _SAME_FWHM_TOLERANCE * fwhm
+    )
+
+
+def _registered_curve(registry_cls, name):
+    """The curve registered under exactly ``name``, or ``None``."""
+    try:
+        curve = registry_cls.get_filter(name=name)
+    except (KeyError, ValueError):
+        return None
+    registered = getattr(curve, "name", name)
+    return curve if str(registered).lower() == name.lower() else None
+
+
+def _curve_origin(curve) -> str:
+    path = getattr(curve, "source_path", None)
+    if path:
+        return str(path)
+    description = str(getattr(curve, "description", "") or "").strip()
+    return description or "unknown origin"
+
+
 def register_spherex_filter(
     registry_cls,
     *,
@@ -157,8 +215,17 @@ def register_spherex_filter(
     subchannel: int,
     band_name: str | None = None,
     response_root=None,
+    replaced: dict | None = None,
 ):
-    """Register and return one SPHEREx response in a Filters-like registry."""
+    """Register and return the IRSA response of one SPHEREx channel in a Filters-like registry.
+
+    A curve already registered under the channel's name (``SPHEREx.m1001``, ...)
+    is returned only when it is the IRSA response itself or the same curve
+    (pivot within 1e-4, FWHM within 1e-3). Any other curve, e.g. an old
+    per-galaxy SPHEREx mosaic curve, is replaced by the IRSA response with an
+    alert (0.18.1; before, the other curve was used silently). ``replaced``
+    (optional dict) receives ``{name: origin of the replaced curve}``.
+    """
     expected_band = band_name_for_channel(detector, subchannel)
     band_name = expected_band if band_name is None else str(band_name)
     if band_name.lower() != expected_band.lower():
@@ -169,25 +236,44 @@ def register_spherex_filter(
         )
 
     canonical_name = f"SPHEREx.{band_name}"
-    try:
-        return registry_cls.get_filter(name=canonical_name)
-    except (KeyError, ValueError):
-        pass
+    description = _irsa_description(detector, subchannel)
+    existing = _registered_curve(registry_cls, canonical_name)
+    if existing is not None and str(getattr(existing, "description", "")) == description:
+        return existing
 
     wavelength, response, _ = load_spherex_response(
         detector,
         subchannel,
         response_root=response_root,
     )
+    if existing is not None:
+        if _same_curve(existing, wavelength, response):
+            return existing
+        from ..utils.reporting import emit_alert
+
+        origin = _curve_origin(existing)
+        try:
+            old_pivot, old_fwhm = _pivot_and_fwhm(existing.wavelength, existing.response)
+        except (AttributeError, TypeError, ValueError):
+            old_pivot, old_fwhm = float("nan"), float("nan")
+        pivot, fwhm = _pivot_and_fwhm(wavelength, response)
+        emit_alert(
+            f"filter {canonical_name} was already registered with a different curve ({origin}; "
+            f"pivot {old_pivot:.1f}, FWHM {old_fwhm:.1f}); it is replaced by the IRSA "
+            f"{SPHEREX_CALIBRATION_VERSION} response of detector {detector} subchannel "
+            f"{subchannel} (pivot {pivot:.1f}, FWHM {fwhm:.1f} Angstrom). Do not load other "
+            "SPHEREx curves with these names together with PSFCOMMON cubes",
+            context=canonical_name,
+            dedupe_key=("spherex-filter-replaced", canonical_name, origin),
+        )
+        if replaced is not None:
+            replaced[canonical_name] = origin
     registry_cls.add_custom(
         canonical_name,
         wavelength,
         response,
         unit_type="photon",
-        description=(
-            f"IRSA SPHEREx {SPHEREX_CALIBRATION_VERSION} MeanAllPixel "
-            f"SubChannel17 detector {detector} subchannel {subchannel}"
-        ),
+        description=description,
         announce=False,
     )
     return registry_cls.get_filter(name=canonical_name)

@@ -279,6 +279,39 @@ NGC 3627 m500 with a 16.7″ target, the 64 filled holes (159 px) then made
 lost pixels covers fewer pixels than the others; one alert per galaxy names
 these bands with their valid fraction.
 
+### Incomplete Total rows (0.18.1)
+
+A Total row summed without the band's own invalid bins is low. Since 0.18.1
+the light it misses is estimated, and the Total flux and error are set
+invalid (−99) when that light exceeds `incomplete_total_sigma` (default 1.0)
+Total errors. Only error-modelled catalogues are checked.
+
+1. Rows invalid in ≥ 90 % of the bands (survey edges) are common and ignored.
+   The band's own invalid rows are its other invalid rows.
+2. References are up to 2 bands nearest in log λ (filter pivot, else the
+   `m<nm>` name) that are invalid on ≤ 2 % of these rows.
+3. For each reference, f = Σ max(F_ref, 0) over the own rows / Σ over all
+   usable rows (neither common nor invalid in the reference); f is averaged.
+4. Missing light = T·f/(1−f), where T is the Total; sigma = |missing| / σ_T.
+
+A fraction of valid bins is not used as the rule: the light, not the area,
+matters. On NGC3627 a > 5 % (> 10 %) cut excluded 32 (22) SPHEREx bands and
+still kept 3 (5) of the 10 bands that lose more than 1σ; m4915 has 32 %
+invalid bins but loses 1.8 % of its light (0.4σ). The rule above excludes
+exactly those 10 bands (m2399 loses 44 %, 19σ).
+
+* One alert per galaxy names the excluded bands, with the missing percentage
+  and sigma. Bands with no valid neighbour keep their Total, with an alert.
+  Bands without a known wavelength are only noted.
+* `incomplete_total_sigma=None` records the estimate but keeps every Total.
+  The option is accepted by `add_total_flux_rows`, `prepare_galaxy_catalogs`,
+  `write_image_set_catalog` and `GalaxyImageSet.write_catalog`.
+* The record per band is in `df.attrs["spec7dt_total_completeness"]`
+  (`{galaxy: {flux_column: {...}}}`) and in the ERRMODEL table of FITS
+  catalogues: `total_own_invalid`, `total_missing_fraction`,
+  `total_missing_sigma`, `total_excluded`, `total_references`; header card
+  `EMTOTSIG` gives the threshold (−1 for none).
+
 ## Sky around the galaxy (0.18, opt-in)
 
 Two opt-in features use the same pixels, the sky around the galaxy. They follow

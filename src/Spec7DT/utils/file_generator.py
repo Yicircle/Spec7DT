@@ -48,6 +48,18 @@ INVALID_PIXELS_KEY = "spec7dt_invalid_pixels"
 # ``{galaxy: {"<obs>.<band>": {"EXTCORR": ..., "EXTEBV": ..., "EXTMAP": ..., "EXTAMAG": ...}}}``.
 EXTINCTION_KEY = "spec7dt_extinction"
 _EXTINCTION_CARDS = ("EXTCORR", "EXTEBV", "EXTMAP", "EXTAMAG")
+# ``df.attrs[TOTAL_COMPLETENESS_KEY]`` (0.18.1): per galaxy and flux column with
+# its own invalid rows, the light missing from the Total row (estimated from
+# neighbouring bands) and whether the Total entry was excluded.
+TOTAL_COMPLETENESS_KEY = "spec7dt_total_completeness"
+# A band's Total is excluded when its missing light exceeds this many Total errors.
+INCOMPLETE_TOTAL_SIGMA = 1.0
+# Rows invalid in at least this fraction of the bands are common to all bands
+# (masks, edges); they do not count as a band's own invalid rows.
+_COMMON_INVALID_FRACTION = 0.9
+# A reference band may be invalid on at most this fraction of the band's own rows.
+_REFERENCE_MAX_INVALID = 0.02
+_REFERENCE_BANDS = 2
 
 
 def extinction_metadata(image_set):
@@ -776,14 +788,19 @@ def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
     return pd.concat(pieces, ignore_index=True)[columns]
 
 
-def _error_model_hdus(error_model, galaxies, filter_columns):
-    """One ``<GAL>_ERRMODEL`` table per galaxy (band fractions, group, rho)."""
+def _error_model_hdus(error_model, galaxies, filter_columns, completeness=None):
+    """One ``<GAL>_ERRMODEL`` table per galaxy (band fractions, group, rho).
+
+    ``completeness`` (``{galaxy: {flux_column: record}}``, see
+    :func:`add_total_flux_rows`) fills the ``total_*`` columns.
+    """
     hdus = []
     for galaxy in galaxies:
         galaxy_model = error_model.get("galaxies", {}).get(galaxy)
         if not galaxy_model:
             continue
         bands = galaxy_model.get("bands", {})
+        galaxy_completeness = dict((completeness or {}).get(galaxy) or {})
         rows = []
         for observatory, band, flux_column, error_column in filter_columns[galaxy]:
             band_model = bands.get(flux_column)
@@ -819,6 +836,9 @@ def _error_model_hdus(error_model, galaxies, filter_columns):
                 "sigma_b_source": str(band_model.get("sigma_b_source") or ""),
                 "delta0": _nan_if_none(band_model.get("delta0")),
                 "err_chi_factor": float(band_model.get("err_chi_factor") or 1.0),
+                # Total-row completeness (0 / NaN / False / "" when the band has no own
+                # invalid rows or no Total was made; Spec7DT 0.18.1).
+                **_completeness_columns(galaxy_completeness.get(flux_column)),
             })
         if not rows:
             continue
@@ -835,8 +855,33 @@ def _error_model_hdus(error_model, galaxies, filter_columns):
         hdu.header["EMCORTOT"] = (
             bool(error_model.get("correlated_totals", True)), "Correlated total errors"
         )
+        thresholds = {
+            record.get("threshold_sigma") for record in galaxy_completeness.values()
+        }
+        if len(thresholds) == 1:
+            threshold = thresholds.pop()
+            hdu.header["EMTOTSIG"] = (
+                -1.0 if threshold is None else float(threshold),
+                "Total excluded above this missing/error (-1 none)",
+            )
         hdus.append(hdu)
     return hdus
+
+
+def _float_or_nan(value):
+    """``float(value)`` keeping inf; NaN for ``None``."""
+    return np.nan if value is None else float(value)
+
+
+def _completeness_columns(record):
+    record = record or {}
+    return {
+        "total_own_invalid": int(record.get("own_invalid_rows") or 0),
+        "total_missing_fraction": _float_or_nan(record.get("missing_fraction")),
+        "total_missing_sigma": _float_or_nan(record.get("missing_sigma")),
+        "total_excluded": bool(record.get("excluded", False)),
+        "total_references": ",".join(record.get("references") or []),
+    }
 
 
 def _nan_if_none(value):
@@ -956,6 +1001,7 @@ def add_total_flux_rows(
     metadata_config: GalaxyMetadataConfig | dict | None = None,
     invalid_values: tuple[float, ...] = (99.0, -99.0),
     error_model: dict | None = None,
+    incomplete_total_sigma: float | None = INCOMPLETE_TOTAL_SIGMA,
 ) -> pd.DataFrame:
     """Return a catalog copy with one integrated-flux row per galaxy.
 
@@ -969,9 +1015,19 @@ def add_total_flux_rows(
     statistical errors ``s`` are recovered from the catalogue errors. Without
     metadata, errors (``*_err`` and EAZY ``E_*``) are combined in quadrature.
     Other numeric catalog columns are summed.
+
+    Bands of the error model with their own invalid rows (e.g. cube holes) miss
+    the light of those rows. It is estimated from the nearest bands in wavelength
+    that are valid there: the fraction of their light in those rows. When the
+    missing light exceeds ``incomplete_total_sigma`` times the band's Total
+    error, the band's Total flux and error are set invalid (0.18.1; ``None``
+    keeps every Total). The estimates are in ``df.attrs[TOTAL_COMPLETENESS_KEY]``
+    and in the ``total_*`` columns of the FITS ``<GAL>_ERRMODEL`` tables.
     """
     if "id" not in df.columns:
         raise ValueError("add_total_flux_rows requires an 'id' column.")
+    if incomplete_total_sigma is not None and not float(incomplete_total_sigma) > 0:
+        raise ValueError("incomplete_total_sigma must be positive or None")
 
     model = error_model if error_model is not None else catalog_error_model(df)
     result = df.copy(deep=True)
@@ -1029,6 +1085,7 @@ def add_total_flux_rows(
             dedupe_key=("total-rows-no-error-model",),
         )
     unmodelled_errors = {}
+    completeness = {}
 
     total_rows = []
     for galaxy in galaxies:
@@ -1094,6 +1151,24 @@ def add_total_flux_rows(
             else:
                 total_row[column] = float(np.nansum(values))
 
+        if modelled:
+            bands = [
+                (flux_column, error_column, band_model.get("observatory"), band_model.get("band"))
+                for error_column, (flux_column, band_model) in modelled.items()
+            ]
+            records = _total_completeness(
+                bands,
+                {flux_column: cleaned(flux_column) for flux_column, *_ in bands},
+                total_row,
+                incomplete_total_sigma,
+            )
+            for flux_column, error_column, *_ in bands:
+                if records.get(flux_column, {}).get("excluded"):
+                    total_row[flux_column] = np.nan
+                    total_row[error_column] = np.nan
+            completeness[galaxy] = records
+            _report_total_completeness(galaxy, records, incomplete_total_sigma)
+
         total_rows.append(total_row)
         _report_total_invalid(df.attrs.get(INVALID_PIXELS_KEY), galaxy, numeric_columns)
 
@@ -1120,6 +1195,8 @@ def add_total_flux_rows(
         df_return.attrs[ERROR_MODEL_KEY] = (
             model if isinstance(model, ErrorModelMetadata) else ErrorModelMetadata(model)
         )
+    if completeness:
+        df_return.attrs[TOTAL_COMPLETENESS_KEY] = completeness
     return df_return
 
 
@@ -1142,6 +1219,161 @@ def _report_total_invalid(invalid_pixels, galaxy, columns):
         context=f"add_total_flux_rows {galaxy}",
         dedupe_key=("total-rows-invalid", galaxy),
     )
+
+
+def _band_wavelength(observatory, band):
+    """Pivot wavelength [Angstrom] of a band, for choosing neighbours, or ``None``.
+
+    Registered filter curve first; else a 7DT/SPHEREx-style name ``m<nm>[w]``.
+    """
+    if observatory is not None and band is not None:
+        try:
+            from ..handlers.filter_handler import Filters
+
+            curve = Filters.get_filter(name=f"{observatory}.{band}")
+            pivot = float(curve.get_properties().pivot_wavelength)
+            if np.isfinite(pivot) and pivot > 0:
+                return pivot
+        except (KeyError, ValueError, AttributeError, TypeError):
+            pass
+    match = re.fullmatch(r"m(\d+(?:\.\d+)?)w?", str(band or "").strip())
+    return 10.0 * float(match.group(1)) if match else None
+
+
+def _total_completeness(bands, flux, total_row, threshold):
+    """Missing light of the Total rows of bands with their own invalid rows (0.18.1).
+
+    ``bands`` lists ``(flux_column, error_column, observatory, band)``; ``flux``
+    maps flux columns to the galaxy's values with NaN for invalid rows. A band's
+    own invalid rows are those not invalid in ``_COMMON_INVALID_FRACTION`` of
+    the bands. The fraction of light in them is taken from up to
+    ``_REFERENCE_BANDS`` bands nearest in wavelength that are valid there, as
+    ``sum(max(F_ref, 0) over own rows) / sum(max(F_ref, 0))``. The missing light
+    is ``T f / (1 - f)``; it is compared with the band's Total error.
+    """
+    names = [flux_column for flux_column, *_ in bands]
+    if len(names) < 2:
+        return {}
+    invalid = np.vstack([~np.isfinite(flux[name]) for name in names])
+    common = invalid.mean(axis=0) >= _COMMON_INVALID_FRACTION
+    errors = {flux_column: error_column for flux_column, error_column, *_ in bands}
+    wavelengths = {flux_column: _band_wavelength(obs, band) for flux_column, _, obs, band in bands}
+    positive = {
+        name: np.clip(np.nan_to_num(flux[name], nan=0.0), 0.0, None) for name in names
+    }
+    records = {}
+    for index, name in enumerate(names):
+        own = invalid[index] & ~common
+        if not own.any():
+            continue
+        record = {
+            "own_invalid_rows": int(own.sum()),
+            "rows": int(np.count_nonzero(~common)),
+            "references": [],
+            "missing_fraction": None,
+            "missing_flux": None,
+            "missing_sigma": None,
+            "excluded": False,
+            "threshold_sigma": None if threshold is None else float(threshold),
+            "unchecked_reason": None,
+        }
+        records[name] = record
+        wavelength = wavelengths.get(name)
+        if not wavelength:
+            record["unchecked_reason"] = "no wavelength"
+            continue
+        candidates = sorted(
+            (other for other in names if other != name and wavelengths.get(other)),
+            key=lambda other: abs(np.log(wavelengths[other] / wavelength)),
+        )
+        fractions = []
+        for other in candidates:
+            other_index = names.index(other)
+            if invalid[other_index][own].mean() > _REFERENCE_MAX_INVALID:
+                continue
+            usable = ~invalid[other_index] & ~common
+            light = float(positive[other][usable].sum())
+            if light <= 0:
+                continue
+            fractions.append(float(positive[other][usable & own].sum()) / light)
+            record["references"].append(str(other))
+            if len(fractions) == _REFERENCE_BANDS:
+                break
+        if not fractions:
+            record["unchecked_reason"] = "no valid neighbour"
+            continue
+        fraction = float(np.mean(fractions))
+        total = float(total_row.get(name, np.nan))
+        error = float(total_row.get(errors[name], np.nan))
+        if not np.isfinite(total):
+            record["unchecked_reason"] = "no Total"
+            continue
+        missing = float("inf") if fraction >= 1.0 else total * fraction / (1.0 - fraction)
+        if np.isfinite(error) and error > 0:
+            sigma = abs(missing) / error
+        else:
+            sigma = float("inf") if missing != 0 else 0.0
+        record.update(
+            missing_fraction=fraction,
+            missing_flux=missing,
+            missing_sigma=sigma,
+            excluded=bool(threshold is not None and sigma > float(threshold)),
+        )
+    return records
+
+
+def _report_total_completeness(galaxy, records, threshold):
+    """Alerts for Total rows excluded or not checked by the completeness rule (0.18.1)."""
+    if not records:
+        return
+    def label(name, record):
+        return (
+            f"{name} ({100.0 * record['missing_fraction']:.3g} % missing, "
+            f"{record['missing_sigma']:.2g} sigma)"
+        )
+    excluded = [(name, record) for name, record in records.items() if record["excluded"]]
+    unchecked = [
+        name for name, record in records.items()
+        if record["unchecked_reason"] == "no valid neighbour"
+    ]
+    unknown = [
+        name for name, record in records.items()
+        if record["missing_sigma"] is None and name not in unchecked
+    ]
+    if excluded:
+        excluded.sort(key=lambda item: -item[1]["missing_sigma"])
+        listed = ", ".join(label(name, record) for name, record in excluded[:8])
+        emit_alert(
+            f"{len(excluded)} bands miss more than {threshold:g} Total error of light in their "
+            f"own invalid rows (estimated from neighbouring bands); their Total flux and error "
+            f"are set invalid: {listed}{', ...' if len(excluded) > 8 else ''}. "
+            "incomplete_total_sigma=None keeps them",
+            context=f"add_total_flux_rows {galaxy}",
+            dedupe_key=("total-rows-incomplete", galaxy, tuple(name for name, _ in excluded)),
+        )
+    if unchecked:
+        emit_alert(
+            f"{len(unchecked)} bands have their own invalid rows but no neighbouring band valid "
+            f"there, so the light missing from their Total row is not estimated and the Total "
+            f"is kept: {', '.join(unchecked[:8])}{', ...' if len(unchecked) > 8 else ''}",
+            context=f"add_total_flux_rows {galaxy}",
+            dedupe_key=("total-rows-unchecked", galaxy, tuple(unchecked)),
+        )
+    if unknown:
+        emit_detail(
+            f"{galaxy}: the missing Total light of {', '.join(unknown[:8])}"
+            f"{', ...' if len(unknown) > 8 else ''} is not estimated (no wavelength or no Total)"
+        )
+    kept = len(records) - len(excluded) - len(unchecked) - len(unknown)
+    if kept:
+        emit_detail(
+            f"{galaxy}: {kept} bands with their own invalid rows keep their Total "
+            + (
+                f"(estimated missing light <= {threshold:g} Total error)"
+                if threshold is not None
+                else "(incomplete_total_sigma=None)"
+            )
+        )
 
 
 def concat_catalogs(catalogs, **concat_kwargs) -> pd.DataFrame:
@@ -1288,6 +1520,7 @@ def prepare_galaxy_catalogs(
     galaxy_metadata=None,
     metadata_config=None,
     invalid_values=(99.0, -99.0),
+    incomplete_total_sigma=INCOMPLETE_TOTAL_SIGMA,
 ):
     """Build per-galaxy catalog views using the image set's real filters."""
     df = catalog_frame.data
@@ -1304,10 +1537,12 @@ def prepare_galaxy_catalogs(
             metadata_config=metadata_config,
             invalid_values=invalid_values,
             error_model=catalog_error_model(catalog_frame),
+            incomplete_total_sigma=incomplete_total_sigma,
         )
         if include_total
         else df.copy(deep=True)
     )
+    completeness = work.attrs.get(TOTAL_COMPLETENESS_KEY) or {}
     row_galaxies = catalog_row_galaxies(work)
     catalog_galaxies = list(dict.fromkeys(row_galaxies.tolist()))
     missing_galaxies = sorted(set(catalog_galaxies) - set(image_set.data))
@@ -1353,6 +1588,8 @@ def prepare_galaxy_catalogs(
             .reset_index(drop=True)
             .copy()
         )
+        if galaxy in completeness:
+            result[galaxy].attrs[TOTAL_COMPLETENESS_KEY] = {galaxy: completeness[galaxy]}
         filter_columns[galaxy] = filters
 
     if not result:
@@ -1772,6 +2009,7 @@ def write_image_set_catalog(
     invalid_values=(99.0, -99.0),
     include_drill_metadata=False,
     overwrite=False,
+    incomplete_total_sigma=INCOMPLETE_TOTAL_SIGMA,
 ):
     """Write a stored pipeline catalog using per-galaxy filter selections.
 
@@ -1780,6 +2018,8 @@ def write_image_set_catalog(
     drilling sidecars carry it under ``error_model``. With SPHEREx cube planes it
     also gets one ``<GAL>_LAMEFF`` table per galaxy, the effective wavelength of
     each row (see :func:`~Spec7DT.utils.effective_wavelength.read_catalog_effective_wavelength`).
+    With ``include_total`` the Total rows follow the completeness rule of
+    :func:`add_total_flux_rows` (``incomplete_total_sigma``).
     """
     output_path = Path(output_path)
     output_format = _normalize_catalog_format(output_path, format)
@@ -1790,9 +2030,13 @@ def write_image_set_catalog(
         galaxy_metadata=galaxy_metadata,
         metadata_config=metadata_config,
         invalid_values=invalid_values,
+        incomplete_total_sigma=incomplete_total_sigma,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     error_model = catalog_error_model(catalog_frame)
+    completeness = {}
+    for galaxy_df in galaxy_catalogs.values():
+        completeness.update(galaxy_df.attrs.get(TOTAL_COMPLETENESS_KEY) or {})
     wavelength_table = catalog_effective_wavelength(catalog_frame)
     drilling_metadata = (
         _build_drilling_metadata(
@@ -1849,7 +2093,7 @@ def write_image_set_catalog(
         if drilling_metadata is not None:
             hdus.extend(_drilling_metadata_hdus(drilling_metadata))
         if error_model:
-            hdus.extend(_error_model_hdus(error_model, galaxy_catalogs, filter_columns))
+            hdus.extend(_error_model_hdus(error_model, galaxy_catalogs, filter_columns, completeness))
         if wavelength_table is not None:
             hdus.extend(effective_wavelength_hdus(
                 wavelength_table, galaxy_catalogs, _safe_output_component, invalid_values
@@ -1862,6 +2106,11 @@ def write_image_set_catalog(
         emit_detail(
             "Effective wavelengths of the SPHEREx bins are written to FITS catalogues "
             f"only; for {output_format} use df.attrs['{EFFECTIVE_WAVELENGTH_KEY}']"
+        )
+    if completeness:
+        emit_detail(
+            "Total-row completeness estimates are written to FITS catalogues only; for "
+            f"{output_format} use add_total_flux_rows(...).attrs['{TOTAL_COMPLETENESS_KEY}']"
         )
 
     suffix_by_format = {

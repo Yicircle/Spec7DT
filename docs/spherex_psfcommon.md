@@ -79,6 +79,16 @@ have different resolutions and cannot form pixel SEDs.
     about 2 % low;
   - `NOISE_CORR` is not negligible (|ρ| > 10⁻³) on its outermost stored lag,
     so large-block `NCORRF<n>` would be truncated.
+* **Filter curves.** Each channel is registered as `SPHEREx.<band>` with the
+  IRSA mean channel response (description `IRSA SPHEREx 202607 MeanAllPixel
+  SubChannel17 detector <d> subchannel <s>`). Since 0.18.1 a curve already
+  registered under that name (for example an old per-galaxy mosaic curve
+  loaded with `Filters.load_filter`) is replaced with an alert when its pivot
+  differs by more than 1e-4 or its FWHM by more than 1e-3 (relative). A copy
+  of the IRSA response is kept without an alert. The replaced curve's origin
+  is in the homogenized provenance as `filter_curve_replaced` (`None` when
+  nothing was replaced). On NGC3627 the old curves differed by up to 1 % in
+  pivot (m1025: 10250 Å vs 10150 Å) and 10 % in FWHM.
 * **PSF.** Every plane has the same PSF: a circular Gaussian of
   `TARGET_SIGMA` native pixels convolved with the 6.15″ pixel. The
   `spherex-psfcommon-gaussian` provider renders it and validates it against the

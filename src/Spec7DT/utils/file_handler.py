@@ -1238,11 +1238,15 @@ class GalaxyImageSet:
         invalid_values=(99.0, -99.0),
         include_drill_metadata=False,
         overwrite=False,
+        incomplete_total_sigma=1.0,
     ):
         """Write the latest pipeline catalog as per-galaxy FITS/ASCII tables.
 
         With ``include_drill_metadata=True``, FITS files receive drilling
         metadata extensions and ASCII files receive per-galaxy JSON sidecars.
+        With ``include_total=True``, a band's Total is set invalid when the light
+        missing in its own invalid rows exceeds ``incomplete_total_sigma`` Total
+        errors (0.18.1; ``None`` keeps every Total, see ``add_total_flux_rows``).
         """
         catalog_frame = self._require_last_catalog()
         return write_image_set_catalog(
@@ -1256,6 +1260,7 @@ class GalaxyImageSet:
             invalid_values=invalid_values,
             include_drill_metadata=include_drill_metadata,
             overwrite=overwrite,
+            incomplete_total_sigma=incomplete_total_sigma,
         )
 
     def write_white_image(

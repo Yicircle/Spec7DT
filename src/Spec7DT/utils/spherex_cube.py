@@ -852,6 +852,7 @@ class SpherexMosaicImporter:
 
             # Resolve all calibration inputs before allocating and mutating the
             # returned image set, so malformed cubes fail atomically.
+            replaced_filters = {}
             for channel in channel_specs:
                 register_spherex_filter(
                     Filters,
@@ -859,6 +860,7 @@ class SpherexMosaicImporter:
                     subchannel=channel["subchannel"],
                     band_name=channel["band"],
                     response_root=self.response_root,
+                    replaced=replaced_filters,
                 )
 
             image_set = GalaxyImageSet(auto_ensure_filters=False)
@@ -942,6 +944,8 @@ class SpherexMosaicImporter:
                         "negative_holes": plane_state["negative_holes"],
                         "epsf_stamp": homogenized_state["epsf_stamp"],
                         "psf_wing_model": homogenized_state["psf_wing_model"],
+                        # Origin of a same-name curve replaced by the IRSA response (0.18.1).
+                        "filter_curve_replaced": replaced_filters.get(f"SPHEREx.{channel['band']}"),
                     })
                 image_set.add_array(
                     image,

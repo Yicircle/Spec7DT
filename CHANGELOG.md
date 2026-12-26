@@ -4,6 +4,42 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [Unreleased] — 0.18.1
+
+### Changed (results)
+- Total rows of bands with their own invalid bins (cube holes) are set
+  invalid (−99) when the light missing from them exceeds 1 Total error
+  (`incomplete_total_sigma`, default 1.0; `None` keeps every Total).
+  - Own invalid rows are those of the band, minus rows invalid in ≥ 90 % of
+    the bands (survey edges).
+  - The missing fraction is taken from up to 2 neighbouring bands in log λ
+    that are valid on ≥ 98 % of these rows: Σ max(F_ref, 0) on the rows over
+    Σ on all usable rows, averaged. Missing light = T·f/(1−f).
+  - One alert per galaxy names the excluded bands with the missing percentage
+    and sigma. Bands with no valid neighbour are kept with an alert.
+  - The result is in `df.attrs["spec7dt_total_completeness"]` and in the
+    catalogue's ERRMODEL table (`total_own_invalid`, `total_missing_fraction`,
+    `total_missing_sigma`, `total_excluded`, `total_references`; card
+    `EMTOTSIG`).
+  - A valid-pixel fraction cut was rejected: on NGC3627 it either excluded 22–32
+    bands or missed 3–5 of the 10 that lose more than 1σ (m4915 has 32 %
+    invalid bins but loses 1.8 % of its light).
+  - On NGC3627 (0.18.0 catalogue) 10 of 98 SPHEREx Totals are excluded:
+    m2399 (44 % missing, 19σ), m4331, m4951, m3476, m4148, m1284, m2951,
+    m4533, m4879, m1631.
+- A cube channel no longer reuses an already registered filter curve with the
+  same name. If the curve differs from the IRSA channel response (pivot by
+  more than 1e-4 or FWHM by more than 1e-3, relative), an alert names its
+  origin and the IRSA response replaces it. A copy of the IRSA response (for
+  example one written for CIGALE and loaded again) is kept silently. The
+  homogenized provenance records the replaced curve as
+  `filter_curve_replaced`. `register_spherex_filter(..., replaced=dict)`
+  reports the replacements.
+
+### Fixed
+- Both known issues of 0.18.0 above (filter-name collision, low Totals from
+  cube holes).
+
 ## [0.18.0] — 2026-12-26
 
 ### Changed (results)
@@ -258,14 +294,14 @@ with the exact Spec7DT version that wrote them.
     differences +0.09 % at 9″ and 12″.
 
 ### Known issues
-- A cube channel reuses an already registered filter curve with the same name
-  (`SPHEREx.m1001`, …) instead of the IRSA channel response, without a
-  warning. Old per-galaxy SPHEREx mosaic curves loaded with
+- (Fixed in 0.18.1.) A cube channel reuses an already registered filter
+  curve with the same name (`SPHEREx.m1001`, …) instead of the IRSA channel
+  response, without a warning. Old per-galaxy SPHEREx mosaic curves loaded with
   `Filters.load_filter` before `querySpherexCube` therefore replace the cube's
   curves. Do not load such curves together with PSFCOMMON cubes. On NGC3627
   the old curves differ by up to 1 % in pivot and 10 % in FWHM.
-- Total rows of bands with their own invalid bins (cube holes) are summed
-  without those bins and are low; an alert lists the bands. On NGC3627 the
+- (Fixed in 0.18.1.) Total rows of bands with their own invalid bins (cube
+  holes) are summed without those bins and are low; an alert lists the bands. On NGC3627 the
   missing light, estimated from the neighbouring channels, exceeds the Total
   error in 10 of 98 SPHEREx bands (m2399: 44 %).
 - With `psf_wing_model=True` the invalid regions around cube holes grow (see
