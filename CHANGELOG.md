@@ -4,7 +4,7 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
-## [Unreleased] — 0.18.3
+## [0.18.3] — 2026-12-28
 
 ### Changed (results)
 - Galactic extinction: whether a band lies inside the CCM89 range is now
