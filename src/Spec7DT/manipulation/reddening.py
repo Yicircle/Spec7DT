@@ -1,15 +1,18 @@
-import re
 import warnings
 
 import numpy as np
 
 from ..handlers.filter_handler import Filters
+from ..noise.calibration import SEVEN_DT_BAND_NAME
 from ..utils.utility import useful_functions
 from ..utils.reporting import emit_alert, emit_detail
 
 # Schlafly & Finkbeiner (2011) recalibration of the SFD (1998) E(B-V) map.
 SFD_EBV_SCALE = 0.86
-_NOMINAL_7DT_BAND = re.compile(r"^m(\d{3,4})w?$", re.IGNORECASE)
+# Wavelength range [Angstrom] of reddening_ccm.
+CCM89_RANGE = (9.1e2, 3.3e4)
+# A band is inside the range when its response above this fraction of the peak is.
+RESPONSE_EDGE_FRACTION = 0.01
 
 
 class Reddening:
@@ -97,7 +100,7 @@ class Reddening:
         """
         if str(observatory).upper() != "7DT":
             return None
-        match = _NOMINAL_7DT_BAND.match(str(band).strip())
+        match = SEVEN_DT_BAND_NAME.match(str(band).strip())
         if match is None:
             return None
         return float(match.group(1)) * 10.0
@@ -144,16 +147,24 @@ class Reddening:
             status = f"approx: CCM89 RV=3.1 at {nominal:.0f} A"
 
         # Check if filter is valid for the CCM89 model
-        if (max(wave) > 3.3 * 1e4) | (min(wave) < 9.1 * 1e2):
+        inside, (low, high) = self._ccm89_samples(wave, resp)
+        if inside is None:
             emit_alert(
                 "Skipping dereddening because the filter response lies outside "
-                f"the CCM89 range ({min(wave):.1f}–{max(wave):.1f} Angstrom).",
+                f"the CCM89 range ({low:.1f}–{high:.1f} Angstrom).",
                 context=self._target,
                 dedupe_key="reddening.ccm89_range",
             )
             self._record(image_set, header, galaxy_name, observatory, band,
                          "none: outside CCM89 range")
             return 0
+        if resp is not None and not inside.all():
+            total = np.trapezoid(resp, x=wave)
+            wave, resp = wave[inside], resp[inside]
+            emit_detail(
+                f"{self._target}: {100 * (1 - np.trapezoid(resp, x=wave) / total):.2g} % of the "
+                "response lies outside the CCM89 range and is not used for the mean extinction"
+            )
 
         if resp is None:
             red = self.reddening_ccm(wave, ebv=self.ebv, a_v=None, r_v=3.1, model='ccm89')
@@ -172,6 +183,28 @@ class Reddening:
             EXTMAP=(ebv_source, "Source of the Galactic E(B-V)"),
             EXTAMAG=(float(A_mean), "Band-mean Galactic extinction [mag]"),
         )
+
+    @staticmethod
+    def _ccm89_samples(wave, resp=None):
+        """``(inside, (low, high))``: curve samples inside the CCM89 range, or ``None``.
+
+        ``low``-``high`` is the wavelength span where the response is at least
+        ``RESPONSE_EDGE_FRACTION`` of its peak. The band is usable when that span
+        lies inside the range. Before 0.18.3 the whole curve had to, so out-of-band
+        leakage (SPHEREx detector 4 is tabulated to 4.3 um) excluded bands well
+        inside the range.
+        """
+        wave = np.asarray(wave, dtype=float)
+        core = np.ones(wave.shape, dtype=bool)
+        if resp is not None:
+            resp = np.asarray(resp, dtype=float)
+            peak = float(np.max(resp))
+            if peak > 0:
+                core = resp >= RESPONSE_EDGE_FRACTION * peak
+        low, high = float(wave[core].min()), float(wave[core].max())
+        if low < CCM89_RANGE[0] or high > CCM89_RANGE[1]:
+            return None, (low, high)
+        return (wave >= CCM89_RANGE[0]) & (wave <= CCM89_RANGE[1]), (low, high)
 
     def get_resp_curve(self, verbose=False):
         """Get response curve using the Filters class."""

@@ -1,16 +1,24 @@
 import numpy as np
+from astropy.wcs import WCS
 
+from ..utils.reporting import emit_alert
 from ..utils.utility import useful_functions
 from ..core import AnalysisProduct
 
 class CutRegion:
     
     @classmethod
-    def get_shape(cls, box_size, image_data, galaxy_name, observatory, band, image_set, cut_coeff):
+    def get_shape(cls, box_size, image_data, galaxy_name, observatory, band, image_set, cut_coeff,
+                  header=None, metadata_resolver=None):
+        """Aperture of one band: ``box_size``, or ``cut_coeff`` times the ellipse of the source
+        at the galaxy's position (0.18.3; before, the largest source in the image)."""
         if (box_size is None) or (not box_size):
+            context = f"{galaxy_name}/{observatory}/{band}"
             x, y, a, b, th = useful_functions.get_galaxy_radius(
                 image_data,
-                context=f"{galaxy_name}/{observatory}/{band}",
+                context=context,
+                position=cls._galaxy_position(
+                    image_data, header, galaxy_name, metadata_resolver, context),
             )
             a = cut_coeff * a; b = cut_coeff * b
             box_size = (x, y, a, b, th)
@@ -22,6 +30,32 @@ class CutRegion:
                   "b": box_size[3], "theta": box_size[4]},
         )
     
+    @staticmethod
+    def _galaxy_position(image_data, header, galaxy_name, metadata_resolver, context):
+        """Pixel (x, y) of the galaxy from its coordinate and the WCS; None with an alert."""
+        try:
+            if header is None:
+                raise ValueError("no header")
+            coord = useful_functions.get_sky_loc(
+                galaxy_name,
+                header=header,
+                metadata_resolver=metadata_resolver,
+                required=True,
+                image_shape=np.shape(image_data),
+            )
+            x, y = (float(value) for value in WCS(header).celestial.world_to_pixel(coord))
+            if not (np.isfinite(x) and np.isfinite(y)):
+                raise ValueError("the coordinate has no pixel in this image")
+            return x, y
+        except Exception as exc:
+            emit_alert(
+                f"The galaxy's position in the image is not known ({exc}); the largest source "
+                "in the image is taken as the galaxy. Check the aperture.",
+                context=context,
+                dedupe_key="galaxy_geometry.position_unknown",
+            )
+            return None
+
     @classmethod
     def cutout_region(cls, image_data, error_data, galaxy_name, observatory, band, image_set):
         cuts = useful_functions.extract_values_recursive(image_set.cutout_shape, galaxy_name)

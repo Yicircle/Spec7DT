@@ -122,7 +122,7 @@ class SafePSFConfig:
     kernel_solve_binning: Literal["auto", "off"] = "auto"
     max_target_trials: int = 12
     target_bisection_steps: int = 5
-    # Kernels solved in parallel (threads) per target trial; 1 = serial (0.18 default 4).
+    # Kernels solved in parallel (worker processes) per target trial; 1 = serial (0.18 default 4).
     kernel_workers: int = 4
     kernel_sum_tolerance: float = 1e-6
     kernel_centroid_tolerance: float = 0.05
@@ -412,6 +412,21 @@ def _passes_qc(metrics, config):
     )
 
 
+def _fails_only_on_edge_mass(metrics, config):
+    """QC fails on ``kernel_edge_mass`` alone: the kernel is too small.
+
+    The binned solve then goes to the next size without the weaker regularizations,
+    whose bounded solves are the slow ones (0.18.3). The largest size still tries
+    them all. A weaker regularization can sometimes lower the edge mass enough to pass
+    at the same size, so the accepted kernel can be one size larger than before for a
+    source with wings; it passes the same QC. The native-grid loops, where that is more
+    common, keep trying every regularization.
+    """
+    return metrics["kernel_edge_mass"] >= config.kernel_edge_tolerance and _passes_qc(
+        {**metrics, "kernel_edge_mass": 0.0}, config
+    )
+
+
 def _required_kernel_size(variance_source, variance_target):
     """Odd kernel size covering +-4 sigma of the Gaussian-equivalent matching kernel."""
     sigma = np.sqrt(max(float(variance_target) - float(variance_source), 0.25))
@@ -636,6 +651,8 @@ def _binned_kernel_attempt(
                 if best is None or coarse_metrics["l1_error"] < best[3]["l1_error"]:
                     coarse_metrics.update({"solve_binning": float(factor), "kernel_size": float(size)})
                     best = (None, None, None, coarse_metrics)
+                if not at_max and _fails_only_on_edge_mass(coarse_metrics, config):
+                    break
                 continue
             kernel = _upsample_kernel(coarse_kernel, factor)
             matched_items = []
@@ -662,6 +679,8 @@ def _binned_kernel_attempt(
                 return "ok", candidate, coarse_max, edge_at_max
             if best is None or metrics["l1_error"] < best[3]["l1_error"]:
                 best = candidate
+            if not at_max and _fails_only_on_edge_mass(metrics, config):
+                break
     return "failed", best, coarse_max, edge_at_max
 
 
@@ -1109,13 +1128,17 @@ class SafePointSpreadFunction:
             negative_mass_tolerance=config.negative_mass_tolerance,
             provenance={
                 "stack_stars": info["stars"],
+                "stack_extended": info["skipped"]["extended"],
+                "stack_r50_arcsec": info["half_light_radius_arcsec"],
                 "stack_size": info["stamp_size"],
                 "ee_normalization_radius_arcsec": info["norm_radius_arcsec"],
                 "growth_difference": info["growth_difference"],
             },
         )
         emit_detail(
-            f"Stacked ePSF: {info['stars']} stars, {info['stamp_size']} px stamps, "
+            f"Stacked ePSF: {info['stars']} stars (r50={info['half_light_radius_arcsec']:.3g} arcsec, "
+            f"{info['skipped']['extended']} of {info['candidates']} candidates off the stellar "
+            f"locus), {info['stamp_size']} px stamps, "
             f"growth-curve difference "
             + ", ".join(
                 f'{100 * d:+.2f} % at {r:g}"'

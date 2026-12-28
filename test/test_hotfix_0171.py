@@ -268,13 +268,17 @@ class MetadataEbvTests(unittest.TestCase):
 
 
 class PredefinedPsfLibraryTests(unittest.TestCase):
-    def test_missing_library_returns_none_with_alert(self):
+    def test_missing_library_returns_none_with_a_note(self):
         with mock.patch("Spec7DT.reduction.PSF.resources.files",
                         side_effect=ModuleNotFoundError("No module named 'Spec7DT.reference.psfs'")):
-            with warnings.catch_warnings(record=True) as caught:
+            with warnings.catch_warnings(record=True) as caught, \
+                    mock.patch("Spec7DT.reduction.PSF.emit_alert") as alert:
                 warnings.simplefilter("always")
                 self.assertIsNone(PointSpreadFunction.get_predefined_model("7DT", "m650"))
-        self.assertTrue(any("reference/psfs is not installed" in m for m in _runtime_messages(caught)))
+        # Information, not a warning, since 0.18.3: the library is never in the wheel.
+        self.assertEqual(_runtime_messages(caught), [])
+        self.assertIn("reference/psfs is not part of", alert.call_args.args[0])
+        self.assertEqual(alert.call_args.kwargs["level"], "info")
 
 
 class AnalyticPsfFallbackTests(unittest.TestCase):

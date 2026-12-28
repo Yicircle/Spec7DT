@@ -56,7 +56,8 @@ _BAND_ALIASES = {
 }
 
 _BAND_SUFFIX = re.compile(r"(?:mu|um|micron|microns)$")
-_SEVEN_DT_MEDIUM_BAND = re.compile(r"^m(\d{3,4})$")
+# 7DT band names with the centre in nm: medium bands (m650) and wide bands (m375w).
+SEVEN_DT_BAND_NAME = re.compile(r"^m(\d{3,4})w?$", re.IGNORECASE)
 _WARNED = set()
 
 
@@ -172,7 +173,7 @@ def _seven_dt_floor(band, header):
 
 
 def _is_blue_7dt_band(band):
-    match = _SEVEN_DT_MEDIUM_BAND.match(band.casefold())
+    match = SEVEN_DT_BAND_NAME.match(band)
     if match:
         return int(match.group(1)) <= SEVEN_DT_BLUE_LIMIT_NM
     return band.casefold() == "u"

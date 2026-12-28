@@ -929,17 +929,24 @@ class PointSpreadFunction:
         """Return the path of a packaged PSF model for (observatory, band), or None.
 
         The PSF library (``Spec7DT/reference/psfs``) is too large for the wheel; when it is
-        absent a single alert is emitted and None is returned.
+        absent a single note is emitted and None is returned. A band that then has no
+        measured or supplied PSF gets its own alert in the safe strategy
+        (``SafePSFConfig.analytic_fallback``). The legacy strategy takes the header FWHM or
+        the median of the observatory's other bands, and reports that as a detail only.
         """
         try:
             filter_dir = resources.files("Spec7DT.reference.psfs")
             entries = list(filter_dir.iterdir())
         except (ModuleNotFoundError, FileNotFoundError, NotADirectoryError, TypeError) as exc:
             emit_alert(
-                f"Packaged PSF library Spec7DT/reference/psfs is not installed ({exc}); "
-                "predefined PSF models are unavailable. Copy the library into the package "
-                "or give PSF models explicitly (SafePSFConfig(psf_manifest=...)).",
+                "The optional PSF library Spec7DT/reference/psfs is not part of the installed "
+                f"package ({exc}); PSFs come from the products, the stars or the header (in the "
+                "legacy strategy also from the observatory's other bands). To use "
+                "predefined models, copy the library into the package or give them with "
+                "SafePSFConfig(psf_manifest=...).",
+                level="info",
                 dedupe_key="psf.predefined_library_missing",
+                once=True,
             )
             return None
         for filepath in entries:

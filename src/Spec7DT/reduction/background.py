@@ -1578,38 +1578,52 @@ def _sky_region_residual(image_set, galaxy, observatories, config, error_config,
         valid = sky_region.valid_bins(flux, error)
         sky = sky_region_mask & valid
         n_sky = int(np.count_nonzero(sky))
-        if n_sky < _MIN_VALIDATION_CELLS:
+        with_term = error_config.background_term_enabled(observatory)
+        enough_sky = n_sky >= _MIN_VALIDATION_CELLS
+        if not enough_sky:
             emit_alert(
                 f"only {n_sky} sky bins beyond {ellipse.r0:g} R25 (after the source mask and "
-                "invalid bins); no residual constant is subtracted and no sky background "
-                "term is measured",
+                "invalid bins); no residual constant is subtracted"
+                + (
+                    ", and the sky background term can only use the product header. A larger "
+                    "trim_size gives more sky" if with_term else ". A larger trim_size gives more sky"
+                ),
                 context=target,
                 dedupe_key=("sky-region-few-bins", target),
             )
-            continue
-        constant = sky_region.clipped_mean(flux[sky])
-        corrected = np.asarray(flux, dtype=np.float32) - np.float32(constant)
-        image_set.update_data(corrected, galaxy, observatory, band)
-        residual = np.asarray(corrected, dtype=np.float64)
+            if not with_term:
+                continue
         band_diagnostics = {
-            "algorithm": "constant",
+            "algorithm": "constant" if enough_sky else "none",
             "mode": mode,
             "region": region_text,
-            "value": float(constant),
+            "value": None,
             "sky_bins": n_sky,
             "sky_fraction": float(n_sky / max(1, np.count_nonzero(valid))),
-            "residual_median": float(np.median(residual[sky])),
-            "residual_rms": float(np.std(residual[sky])),
         }
         updated = header.copy()
         updated["SKYREG"] = (region_text[:68], sky_region.SKY_CARDS["SKYREG"])
         updated["SKYNBIN"] = (n_sky, sky_region.SKY_CARDS["SKYNBIN"])
-        updated["SKYCONST"] = (float(constant), sky_region.SKY_CARDS["SKYCONST"])
-        if error_config.background_term_enabled(observatory):
+        if enough_sky:
+            constant = sky_region.clipped_mean(flux[sky])
+            corrected = np.asarray(flux, dtype=np.float32) - np.float32(constant)
+            image_set.update_data(corrected, galaxy, observatory, band)
+            residual = np.asarray(corrected, dtype=np.float64)
+            band_diagnostics.update(
+                value=float(constant),
+                residual_median=float(np.median(residual[sky])),
+                residual_rms=float(np.std(residual[sky])),
+            )
+            updated["SKYCONST"] = (float(constant), sky_region.SKY_CARDS["SKYCONST"])
+        else:
+            # Too few bins for a constant or a local sigma_b. The header sigma_b and
+            # max(ERR_CHI, 1) do not depend on them and still apply (0.18.3).
+            residual = np.asarray(flux, dtype=np.float64)
+        if with_term:
             chi = sky_region.err_chi(header)
             bin_size = int(header.get("BINSIZE", 1) or 1)
             sigma_b, source, note = None, None, None
-            if n_sky * bin_size**2 >= sky_region.MIN_LOCAL_SKY_PIXELS:
+            if enough_sky and n_sky * bin_size**2 >= sky_region.MIN_LOCAL_SKY_PIXELS:
                 sigma_b = sky_region.local_sigma_b(residual[sky], np.asarray(error)[sky], chi)
                 source = "local"
             else:
@@ -1617,8 +1631,9 @@ def _sky_region_residual(image_set, galaxy, observatories, config, error_config,
                 source = None if sigma_b is None else "header"
                 if sigma_b is not None:
                     emit_alert(
-                        f"{n_sky} sky bins ({n_sky * bin_size**2} registered pixels) are fewer than "
-                        f"{sky_region.MIN_LOCAL_SKY_PIXELS}; sigma_b comes from the frame values of "
+                        f"{n_sky} sky bins ({n_sky * bin_size**2} registered pixels) are too few for "
+                        f"a local sigma_b (needs {_MIN_VALIDATION_CELLS} bins and "
+                        f"{sky_region.MIN_LOCAL_SKY_PIXELS} pixels); it comes from the frame values of "
                         "the product header (BLKB16, NCORR16, ERR_CHI, SIG_SKY), which are usually "
                         "larger than around the galaxy (SIGBSRC='header')",
                         context=target,
@@ -1647,13 +1662,15 @@ def _sky_region_residual(image_set, galaxy, observatories, config, error_config,
                 ring_deviation=rings, err_chi_factor=factor,
             )
         image_set.update_header(updated, galaxy, observatory, band)
-        _update_background_header(
-            image_set, updated, galaxy, observatory, band, band_diagnostics, residual=True
-        )
+        if enough_sky:
+            _update_background_header(
+                image_set, updated, galaxy, observatory, band, band_diagnostics, residual=True
+            )
         diagnostics[target] = band_diagnostics
         emit_detail(
-            f"Residual background {target}: constant {constant:.6g} from {n_sky} sky bins "
-            f"({region_text})"
+            f"Residual background {target}: "
+            + (f"constant {constant:.6g}" if enough_sky else "no constant")
+            + f" from {n_sky} sky bins ({region_text})"
             + (
                 f"; sigma_b={band_diagnostics['sigma_b']:.3g} ({band_diagnostics['sigma_b_source']}), "
                 f"delta0={band_diagnostics['delta0']:.3g}"

@@ -12,7 +12,8 @@ Both opt-in features use the same pixels, the "sky around the galaxy":
 
 ``BackgroundConfig(residual_region='r25')`` subtracts the 3-sigma clipped mean
 of these bins from every band (the residual background step), the same
-estimator on the same grid and region for every observatory.
+estimator on the same grid and region for every observatory. With fewer than 16
+sky bins no constant is subtracted, with an alert.
 
 ``ErrorModelConfig(background_term=...)`` measures there the large-scale sky
 background sigma_b per bin of the final grid,
@@ -20,9 +21,9 @@ background sigma_b per bin of the final grid,
     sigma_b^2 = max(0, var_4sigma(sky - constant) - ERR_CHI^2 median(err^2)),
 
 and the catalogue adds it to the bin errors:
-``err^2 = max(ERR_CHI, 1)^2 err_stat^2 + sigma_b^2``. With fewer than 1000 sky
-bins (counted as registered pixels, ``n_bins * bin^2``), the frame value of the
-product header is used instead,
+``err^2 = max(ERR_CHI, 1)^2 err_stat^2 + sigma_b^2``. With fewer than 1000
+registered pixels of sky (``n_bins * bin^2``) or fewer than 16 sky bins, the frame
+value of the product header is used instead,
 ``sigma_b,hdr^2 = max(BLKB16 - 1, 0) NCORR16 ERR_CHI^2 SIG_SKY^2 / 256`` per native
 pixel, scaled to one bin. Total rows use the zero-level term ``(N delta0)^2``
 instead, with ``delta0`` the larger of sigma_b and the largest clipped mean of
@@ -57,7 +58,7 @@ _AB_MJY_ZERO_POINT = 16.4
 # Header cards.
 SKY_CARDS = {
     "SKYREG": "Sky region (r_ell > r0 R25, source mask)",
-    "SKYNBIN": "Sky bins used for the residual sky",
+    "SKYNBIN": "Sky bins beyond r0 R25 (constant needs 16)",
     "SKYCONST": "Residual sky constant subtracted (3-sigma mean)",
     "SIGBGRID": "Sky background sigma_b per bin (final unit)",
     "SIGBSRC": "Origin of SIGBGRID: local, header",

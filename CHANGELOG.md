@@ -4,6 +4,59 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [Unreleased] — 0.18.3
+
+### Changed (results)
+- Galactic extinction: whether a band lies inside the CCM89 range is now
+  decided by the wavelengths where its response is at least 1 % of the peak.
+  Before, the whole tabulated curve had to lie inside. SPHEREx detector-4
+  curves are tabulated to 4.3 µm, so all 51 channels from m2445 on were
+  skipped.
+  - The 11 channels m2445–m3204 are now corrected (1.7–1.1 % brighter for
+    E(B−V) = 0.06). The 40 channels from m3293 on reach beyond 3.3 µm, where
+    CCM89 is not defined, and stay uncorrected, with the same alert.
+  - The response beyond the range (< 1 % of the integral) is left out of the
+    mean extinction. Bands that were corrected before are unchanged.
+- Aperture (`cutout`): each band's ellipse is now measured on the source at the
+  galaxy's position (the segment that covers its coordinate, or the nearest
+  within 3 pixels). Before, it was the largest source in the trimmed image,
+  without a check or an alert. With a 20.7′ trim that was a bright star 11′
+  from NGC4254, and the whole catalogue described the star.
+  - With no source at that position, or no known position, the largest source is
+    still used, now with an alert.
+- `empirical_method='stack'` (opt-in): only point sources are stacked. Up to 200
+  candidates are measured, those whose half-light radius is on the stellar locus
+  are kept, and the 100 brightest of them are used. Galaxies and stars with a
+  saturated, flattened core spoiled the stack before.
+  - On the 366 7DT bands of 17 galaxies, 13 fail the growth-curve check instead
+    of 103. The default (`'mixture'`) is unchanged.
+  - The PSF provenance gains `stack_extended` and `stack_r50_arcsec`.
+
+### Added
+- Galactic extinction in the catalogue's ERRMODEL table: `ext_status`
+  (EXTCORR), `ext_ebv`, `ext_map` and `ext_amag` per band. They are also in the
+  error-model metadata and are read back by `read_catalog_error_model`.
+
+### Fixed
+- Sky background term with fewer than 16 sky bins beyond r0 R25: the band was
+  skipped, so it got neither the header sigma_b nor `max(ERR_CHI, 1)`. Both now
+  apply (`SIGBSRC = 'header'`, `SKYNBIN` < 16, no `SKYCONST`), as documented.
+  The alert now suggests a larger `trim_size`.
+- The 1.5 % calibration floor for 7DT bands at 400 nm and bluer now also covers
+  m375w; the wide-band suffix was not recognised. The other wide bands keep
+  1 %. No PHANGS-7DT band changes.
+
+### Changed
+- Binned PSF-kernel solves go to the next kernel size when a solve fails only
+  on the edge mass, instead of trying the weaker regularizations first. On the
+  366 7DT bands of 17 galaxies (Gaussian PSFs from the header FWHM) the kernels
+  are identical and the solves take 21 s instead of 1491 s of CPU time. For a
+  source with wings (`empirical_method='stack'` or a supplied PSF) the kernel can
+  be one size larger than before; it passes the same QC.
+- The missing optional PSF library (`Spec7DT/reference/psfs`, not in the wheel)
+  is reported as information, not as a warning.
+- Docs: how large `trim_size` must be for `residual_region='r25'`.
+
 ## [0.18.2] — 2026-12-26
 
 ### Fixed

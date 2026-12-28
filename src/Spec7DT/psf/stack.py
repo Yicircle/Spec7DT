@@ -8,6 +8,10 @@ instead of the Gaussian-mixture fit:
   normalization radius and the stamp edge;
 - neighbouring sources are masked from a segmentation of each stamp, and stars
   with a bright neighbour or a masked core are skipped;
+- only point sources are stacked: from up to ``star_pool`` (200) candidates, those
+  whose half-light radius lies on the stellar locus, and of these the
+  ``max_stars`` (100) brightest (0.18.3). Galaxies and stars with a saturated,
+  flattened core are larger;
 - every star is normalized by its flux inside ``norm_radius_arcsec`` (25" by
   default, the ZP_TOT aperture), integrated over its masked radial profile;
 - the stack is the per-pixel median; beyond the core it is replaced by its
@@ -28,6 +32,10 @@ DEFAULT_STACK_RADIUS_ARCSEC = 30.0
 DEFAULT_NORM_RADIUS_ARCSEC = 25.0
 DEFAULT_GROWTH_RADII_ARCSEC = (9.0, 12.0)
 DEFAULT_GROWTH_TOLERANCE = 0.003
+# Width of the stellar locus in ln(half-light radius): measured within these bounds,
+# cut at LOCUS_NSIGMA.
+LOCUS_SIGMA_RANGE = (0.07, 0.10)
+LOCUS_NSIGMA = 3.0
 
 
 def _radius_grid(size):
@@ -64,6 +72,28 @@ def _enclosed(profile, ring_area, ring_radius, radius_px):
     return float(np.sum(filled[inside] * ring_area[inside]))
 
 
+def _point_source_locus(half_light_radii):
+    """``(keep, centre)``: which half-light radii lie on the stellar locus, and its centre.
+
+    The centre is the half-sample mode of ln(r50), which a tail of extended sources does
+    not move. The width is measured on the compact side only.
+    """
+    values = np.log(np.asarray(half_light_radii, dtype=float))
+    ordered = np.sort(values)
+    sample = ordered
+    while len(sample) > 3:
+        count = (len(sample) + 1) // 2
+        widths = sample[count - 1:] - sample[:len(sample) - count + 1]
+        start = int(np.argmin(widths))
+        sample = sample[start:start + count]
+    mode = float(np.mean(sample))
+    compact = mode - ordered[ordered <= mode]
+    low, high = LOCUS_SIGMA_RANGE
+    sigma = 1.4826 * float(np.median(compact)) if len(compact) >= 5 else low
+    sigma = min(max(sigma, low), high)
+    return np.abs(values - mode) < LOCUS_NSIGMA * sigma, float(np.exp(mode))
+
+
 def build_stacked_epsf(
     image,
     pixel_scale,
@@ -76,6 +106,7 @@ def build_stacked_epsf(
     growth_tolerance=DEFAULT_GROWTH_TOLERANCE,
     min_stars=20,
     max_stars=100,
+    star_pool=200,
     neighbour_flux_limit=0.1,
     thresholds=(50.0, 25.0, 15.0, 8.0),
 ):
@@ -122,9 +153,10 @@ def build_stacked_epsf(
     column = "flux" if "flux" in sources.colnames else "peak"
     order = np.argsort(np.asarray(sources[column], dtype=float))[::-1]
 
-    stamps, masks, growth = [], [], []
+    stamps, growth, half_light = [], [], []
+    curve_px = np.arange(int(norm_px) + 1, dtype=float)
     skipped = {"edge": 0, "invalid": 0, "saturated": 0, "background": 0, "neighbour": 0,
-               "core": 0, "flux": 0}
+               "core": 0, "flux": 0, "extended": 0}
     for row in sources[order]:
         ix, iy = int(round(float(row["xcentroid"]))), int(round(float(row["ycentroid"])))
         if iy - half < 0 or ix - half < 0 or iy + half >= image.shape[0] or ix + half >= image.shape[1]:
@@ -184,15 +216,27 @@ def build_stacked_epsf(
         if not np.isfinite(flux) or flux <= 0:
             skipped["flux"] += 1
             continue
+        curve = [_enclosed(profile / flux, ring_area, ring_radius, r) for r in curve_px]
+        r50 = float(np.interp(0.5, curve, curve_px))
+        if not r50 > 0:
+            skipped["flux"] += 1
+            continue
+        half_light.append(r50 * pixel_scale)
         stamp = stamp / flux
         growth.append([_enclosed(profile / flux, ring_area, ring_radius, r) for r in growth_px])
-        stamps.append(np.where(good, stamp, np.nan))
-        masks.append(good)
-        if len(stamps) >= max_stars:
+        stamps.append(np.where(good, stamp, np.nan).astype(np.float32))
+        if len(stamps) >= max(star_pool, max_stars):
             break
+    pool, locus = len(stamps), None
+    if pool >= min_stars:
+        # Sources are in order of brightness, so the first ones kept are the brightest.
+        keep, locus = _point_source_locus(half_light)
+        skipped["extended"] = int(pool - np.count_nonzero(keep))
+        chosen = np.flatnonzero(keep)[:max_stars]
+        stamps, growth = [stamps[i] for i in chosen], [growth[i] for i in chosen]
     if len(stamps) < min_stars:
         raise ValueError(
-            f"only {len(stamps)} isolated unsaturated stars with full {radius_arcsec:g}\" stamps "
+            f"only {len(stamps)} isolated unsaturated point sources with full {radius_arcsec:g}\" stamps "
             f"(need {min_stars}; skipped: "
             + ", ".join(f"{key} {value}" for key, value in skipped.items() if value)
             + ")"
@@ -224,6 +268,8 @@ def build_stacked_epsf(
     differences = [float(m - s) for m, s in zip(model_growth, star_growth)]
     info = {
         "stars": len(stamps),
+        "candidates": pool,
+        "half_light_radius_arcsec": locus,
         "stamp_size": size,
         "norm_radius_arcsec": float(norm_radius_arcsec),
         "growth_radii_arcsec": [float(r) for r in growth_radii_arcsec],

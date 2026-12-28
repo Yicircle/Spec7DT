@@ -264,8 +264,8 @@ not matter for the continuum, but lines at R ≈ 40 (3.3 µm PAH, Paα, Brα, CO
   term `sqrt(f_plane² + f_group²)·|F_T|` on the total flux. The full model,
   configuration and references are in `docs/error_model.md`.
 * **Do not add them twice.** Because the catalogue errors already contain the
-  calibration/systematic terms, set CIGALE `additionalerror = 0` (or only a
-  model-mismatch term) and eazy-py `SYS_ERR = 0`.
+  calibration/systematic terms, use CIGALE `additionalerror` only for a
+  model-mismatch term and set eazy-py `SYS_ERR = 0`.
 * **Error scale.** The statistical error includes `ERRSCALE` (applied at
   import), so a 3×3 bin error is `sqrt(Σ (ERROR·ERRSCALE)²)·sqrt(NCORRF3)`. It
   reproduces the producer's reference bins of NGC 3627 psf_v5 to 0.02 %.

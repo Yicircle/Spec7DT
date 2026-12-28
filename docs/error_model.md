@@ -197,10 +197,14 @@ The model travels with the catalogue:
   Its columns are `flux_column`, `error_column`, `observatory`, `band`,
   `group`, `detector` (−1 if none), `f_sys_plane`, `f_sys_group`, `f_sys`,
   `rho_total`, `NCORRF3`, `fraction_source`, `rho_source`, `rho_reason`, `rho`
-  (JSON), `zp_key`, `zp_used`, `ezp_key`, `ezp_used` (`""`/NaN when none) and
-  `product_noise` (JSON). The zero-point columns are absent in catalogues
-  written before ZP_TOT support, the `rho_*` columns before 0.17.1 and
-  `product_noise` before 0.18. Its header holds
+  (JSON), `zp_key`, `zp_used`, `ezp_key`, `ezp_used` (`""`/NaN when none),
+  `product_noise` (JSON) and the Galactic extinction. `ext_status` is the
+  `EXTCORR` text: `none: <reason>` for a skipped band, `""` when dereddening did
+  not run. `ext_ebv`, `ext_map` and `ext_amag` [mag] are NaN/`""` for a band that
+  was not corrected. The same four keys are in the metadata. The zero-point
+  columns are absent in catalogues written before ZP_TOT support, the `rho_*`
+  columns before 0.17.1, `product_noise` before 0.18 and `ext_*` before 0.18.3.
+  Its header holds
   `EMGAL`, `EMVER`, `EMNY`, `EMNX`, `EMSYSERR` and `EMCORTOT`. Every existing HDU
   and column is unchanged, so readers of older catalogues keep working. ASCII
   drilling sidecars carry the same model under `error_model`.
@@ -337,6 +341,13 @@ error_model_config = {"background_term": ("7DT",)}   # needs residual_region='r2
 The producer recommends r0 = 2 in general and 3 for NGC 3627, which has light
 from the galaxy's outskirts at 1.5–2 R25.
 
+**The trimmed image must reach beyond r0 R25.** The trim comes before these
+features, so a small `trim_size` leaves no sky. On the 6.15″ SPHEREx grid,
+`trim_size=(100, 100)` is 615″ wide. NGC 0628 then has no bin beyond 2 R25 and
+NGC 3627 none beyond 3 R25; with 202 px they have about 1250 and 2000 (3×3 bins,
+before the source mask). Use about 200 px. With `bin=3`, a size of 100 + 6k px
+(e.g. 202) keeps the bins of a 100-px trim at the same sky positions.
+
 **Residual constant** (`BackgroundConfig(residual_region='r25')`). The residual
 background step subtracts the 3σ-clipped mean of these bins from every band. It
 uses the same estimator on the same grid and region for 7DT and SPHEREx. It
@@ -363,8 +374,10 @@ Total rows: s_T^2 = max(ERR_CHI, 1)^2 s_rho^2 + (N delta0)^2
 * The term is added only when the catalogue is made. Adding it to the pixel
   error map before binning would make it uncorrelated, and too small.
 
-With fewer than 1000 sky bins, counted in registered pixels (`n_bins × bin²`),
-sigma_b comes from the frame values of the product header, with an alert:
+With fewer than 1000 registered pixels of sky (`n_bins × bin²`) or fewer than 16
+sky bins, sigma_b comes from the frame values of the product header, with an
+alert. With fewer than 16 bins no residual constant is subtracted either
+(`SKYNBIN` < 16, no `SKYCONST`):
 
 ```
 sigma_b,hdr^2 = max(BLKB16 - 1, 0) NCORR16 ERR_CHI^2 SIG_SKY^2 / 256     ADU^2 per native pixel
@@ -385,8 +398,11 @@ catalogue error model stores `sigma_b`, `sigma_b_source`, `delta0` and
 
 The catalogue errors already contain the calibration and systematic terms.
 
-* **CIGALE:** set `additionalerror = 0.0`, or only a model-mismatch term. The
-  default 10 % would be added again in quadrature.
+* **CIGALE:** `additionalerror` should hold only a model-mismatch term (how
+  well the templates can describe a perfect measurement); `0.0` means the models
+  are taken as exact. The default 10 % would add the calibration again. Bright
+  7DT bins have errors near the 1 % floor, below typical template mismatches,
+  so `0.0` can overfit them.
 * **eazy-py:** set `SYS_ERR = 0` (the template error function is separate and
   may stay).
 * Other fitters: do not add a separate flux-calibration floor.

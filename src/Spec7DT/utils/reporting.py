@@ -21,6 +21,8 @@ from rich.table import Table
 
 
 _ACTIVE_REPORTER = ContextVar("spec7dt_pipeline_reporter", default=None)
+# Keys of the ``once`` notes already printed outside a pipeline.
+_PRINTED_NOTES = set()
 _TARGET_PATTERN = re.compile(
     r"\b((?:NGC|IC|M)[A-Za-z0-9_.+-]*/[A-Za-z0-9_.+-]+/[A-Za-z0-9_.+-]+)"
 )
@@ -74,8 +76,13 @@ def emit_alert(
     context=None,
     dedupe_key=None,
     category=RuntimeWarning,
+    once=False,
 ):
-    """Report an operational alert without corrupting active progress output."""
+    """Report an operational alert without corrupting active progress output.
+
+    In a pipeline alerts with the same ``dedupe_key`` are shown once per run. Outside
+    one, ``once=True`` prints a non-warning message once per process and key.
+    """
     reporter = _ACTIVE_REPORTER.get()
     if reporter is None:
         rendered = str(message)
@@ -83,8 +90,12 @@ def emit_alert(
             rendered = f"{context}: {rendered}"
         if level == "warning":
             warnings.warn(rendered, category, stacklevel=2)
-        else:
-            print(rendered)
+            return
+        if once and dedupe_key is not None:
+            if dedupe_key in _PRINTED_NOTES:
+                return
+            _PRINTED_NOTES.add(dedupe_key)
+        print(rendered)
         return
     reporter.alert(
         str(message),
@@ -226,7 +237,7 @@ class RichPipelineReporter:
         rendered = str(message)
         if context and str(context) not in rendered:
             rendered = f"{context}: {rendered}"
-        style = "yellow" if normalized_level == "warning" else "red"
+        style = {"warning": "yellow", "info": "cyan"}.get(normalized_level, "red")
         label = normalized_level.capitalize()
         console = self._progress.console if self._progress is not None else self.console
         console.print(f"[bold {style}]{label}:[/bold {style}] {escape(rendered)}")

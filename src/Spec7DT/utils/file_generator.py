@@ -499,6 +499,23 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
         "fraction_source": str(source),
         **zero_point,
         "product_noise": product_noise_cards(header),
+        **_band_extinction(header),
+    }
+
+
+def _band_extinction(header):
+    """Galactic extinction applied to a band (``EXTCORR``/``EXTEBV``/``EXTMAP``/``EXTAMAG``).
+
+    ``ext_status`` is ``None`` when the dereddening step did not run; ``ext_amag`` is
+    ``None`` for a band it did not correct (``ext_status`` starts with ``'none'``).
+    """
+    status = _header_get(header, "EXTCORR")
+    source = _header_get(header, "EXTMAP")
+    return {
+        "ext_status": str(status) if status else None,
+        "ext_ebv": _finite_float(_header_get(header, "EXTEBV")),
+        "ext_map": str(source) if source else None,
+        "ext_amag": _finite_float(_header_get(header, "EXTAMAG")),
     }
 
 
@@ -836,6 +853,13 @@ def _error_model_hdus(error_model, galaxies, filter_columns, completeness=None):
                 "sigma_b_source": str(band_model.get("sigma_b_source") or ""),
                 "delta0": _nan_if_none(band_model.get("delta0")),
                 "err_chi_factor": float(band_model.get("err_chi_factor") or 1.0),
+                # Galactic extinction (Spec7DT 0.18.3): ext_status is the EXTCORR text,
+                # "none: <reason>" for a skipped band and "" when dereddening did not run;
+                # the others are NaN / "" when the band was not corrected.
+                "ext_status": str(band_model.get("ext_status") or ""),
+                "ext_ebv": _nan_if_none(band_model.get("ext_ebv")),
+                "ext_map": str(band_model.get("ext_map") or ""),
+                "ext_amag": _nan_if_none(band_model.get("ext_amag")),
                 # Total-row completeness (0 / NaN / False / "" when the band has no own
                 # invalid rows or no Total was made; Spec7DT 0.18.1).
                 **_completeness_columns(galaxy_completeness.get(flux_column)),
@@ -938,6 +962,7 @@ def read_catalog_error_model(path):
                     **_zero_point_from_row(row, table.colnames),
                     **_product_noise_from_row(row, table.colnames),
                     **_background_term_from_row(row, table.colnames),
+                    **_extinction_from_row(row, table.colnames),
                 }
             galaxies[str(hdu.header["EMGAL"])] = {
                 "shape": [int(hdu.header["EMNY"]), int(hdu.header["EMNX"])],
@@ -978,6 +1003,18 @@ def _background_term_from_row(row, colnames):
         "sigma_b_source": str(row["sigma_b_source"]).strip() or None,
         "delta0": _finite_float(row["delta0"]),
         "err_chi_factor": float(row["err_chi_factor"]),
+    }
+
+
+def _extinction_from_row(row, colnames):
+    """Galactic extinction of an ERRMODEL row (columns absent before 0.18.3)."""
+    if "ext_status" not in colnames:
+        return {}
+    return {
+        "ext_status": str(row["ext_status"]).strip() or None,
+        "ext_ebv": _finite_float(row["ext_ebv"]),
+        "ext_map": str(row["ext_map"]).strip() or None,
+        "ext_amag": _finite_float(row["ext_amag"]),
     }
 
 

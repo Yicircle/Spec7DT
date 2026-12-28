@@ -3,7 +3,10 @@ import math
 from astropy.coordinates import SkyCoord
 import astropy.units as u
 from photutils.segmentation import detect_threshold, detect_sources, SourceCatalog
-from .reporting import emit_alert
+from .reporting import emit_alert, emit_detail
+
+# A galaxy whose own pixel is in no segment takes the nearest segment within this distance.
+_GALAXY_SEARCH_PIXELS = 3.0
 
 
 class Observatories:
@@ -83,7 +86,14 @@ class useful_functions:
         return GalaxyMetadataResolver().get_redshift(galaxy_name)
     
     @classmethod
-    def get_galaxy_radius(cls, image, context=None):
+    def get_galaxy_radius(cls, image, context=None, position=None):
+        """Ellipse ``(x0, y0, a, b, theta)`` of the galaxy from the 3 sigma segments.
+
+        ``position`` is the galaxy's pixel ``(x, y)``. The galaxy is the segment that covers
+        it, or the nearest one within 3 pixels (0.18.3). When there is none, the segment
+        with the largest area is used, with an alert. Without ``position`` it is always
+        the largest one.
+        """
         threshold = detect_threshold(image, nsigma=3.0)
 
         segm = detect_sources(image, threshold, npixels=5)
@@ -100,12 +110,39 @@ class useful_functions:
 
         catalog = SourceCatalog(image, segm)
         gal = max(catalog, key=lambda src: src.area)
+        if position is not None:
+            label = cls._segment_at(segm.data, position)
+            if label is None:
+                emit_alert(
+                    "No source is detected at the galaxy's position; the largest source in the "
+                    "image is taken as the galaxy. Check the aperture.",
+                    context=context,
+                    dedupe_key="galaxy_geometry.no_source_at_position",
+                )
+            elif label != gal.label:
+                emit_detail(
+                    f"Galaxy geometry {context}: a larger source ({gal.area.value:.0f} px at "
+                    f"x={gal.xcentroid:.1f}, y={gal.ycentroid:.1f}) is not at the galaxy's "
+                    "position and is ignored."
+                )
+                gal = next(src for src in catalog if src.label == label)
 
         x0, y0 = gal.xcentroid, gal.ycentroid
         a, b = gal.semimajor_sigma.value*2, gal.semiminor_sigma.value*2
         theta = math.radians(gal.orientation.value)
         return x0, y0, a, b, theta
-    
+
+    @staticmethod
+    def _segment_at(labels, position):
+        """Label covering ``position`` (x, y), else the nearest within 3 pixels, else None."""
+        x, y = float(position[0]), float(position[1])
+        rows, columns = np.nonzero(labels)
+        distance = np.hypot(columns - x, rows - y)
+        nearest = int(np.argmin(distance))
+        if distance[nearest] > _GALAXY_SEARCH_PIXELS:
+            return None
+        return int(labels[rows[nearest], columns[nearest]])
+
     @staticmethod
     def get_sky_loc(location, header=None, metadata_resolver=None, required=True, image_shape=None):
         from astropy.coordinates import SkyCoord
