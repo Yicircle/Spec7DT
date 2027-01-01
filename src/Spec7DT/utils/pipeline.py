@@ -1,4 +1,5 @@
 import inspect
+from collections.abc import Mapping
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
@@ -13,7 +14,12 @@ from ..handlers.filter_handler import Filters
 from ..core import AnalysisProduct, CatalogFrame
 from .checkpoint import CheckpointManager
 from .metadata import GalaxyMetadataConfig, GalaxyMetadataResolver
-from .reporting import RichPipelineReporter, pipeline_warning_context, reporter_context
+from .reporting import (
+    RichPipelineReporter,
+    emit_alert,
+    pipeline_warning_context,
+    reporter_context,
+)
 
 
 @dataclass(frozen=True)
@@ -451,10 +457,11 @@ from ..reduction.PSF import (
 )
 from ..reduction.PSF_safe import SafePSFConfig, SafePointSpreadFunction
 from ..manipulation.reddening import Reddening
-from ..manipulation.mask import Masking
+from ..manipulation.mask import Masking, StarMaskConfig
 from ..manipulation.sky_interpolate import interpolate_sky
 from ..division.binning import Bin
 from ..division.cutout import CutRegion
+from ..division.voronoi import VoronoiBinConfig, VoronoiBinning
 from ..noise.config import ErrorModelConfig
 from ..noise.provenance import audit_noise_correlation_supply
 
@@ -492,6 +499,20 @@ class PipelineConfig:
         return bool(self.extras.get(name, False))
 
 
+def _resolve_binning(bin, voronoi_config):
+    """``(integer bin size, VoronoiBinConfig or None)`` of the two binning arguments."""
+    if isinstance(bin, (VoronoiBinConfig, Mapping)):
+        if voronoi_config is not None:
+            raise ValueError(
+                "Specify VoronoiBinConfig via either bin=... or voronoi_config=..., not both"
+            )
+        return 1, VoronoiBinConfig.from_value(bin)
+    bin_size = int(bin)
+    if voronoi_config is not None and bin_size != 1:
+        raise ValueError("bin must be 1 when voronoi_config is provided")
+    return bin_size, VoronoiBinConfig.from_value(voronoi_config)
+
+
 def execute_pipeline(
     galaxy_image_set=None,
     cat_type=None,
@@ -500,8 +521,8 @@ def execute_pipeline(
     verbose=False,
     trim_size=None,
     manual_mask: pd.DataFrame | None = None,
-    gaia_mask=None,
-    bin=1,
+    gaia_mask: bool | str | Path | dict | StarMaskConfig | None = None,
+    bin: int | VoronoiBinConfig | Mapping = 1,
     box_size=None,
     cut_coeff=1.5,
     config: PipelineConfig = None,
@@ -516,6 +537,7 @@ def execute_pipeline(
     resume_from: str | Path | None = None,
     error_model_config: ErrorModelConfig | dict | None = None,
     unit_config: dict | None = None,
+    voronoi_config: VoronoiBinConfig | Mapping | None = None,
 ):
     """Run the Spec7DT image pipeline and return the pixel catalogue.
 
@@ -523,6 +545,12 @@ def execute_pipeline(
     ``{"7DT": {"zp_keys": ["ZP_TOT", "ZP_AUTO"]}}`` (the default) sets the 7DT
     zero-point header keys in priority order. ``{"7DT": {"zp_keys": ["ZP_AUTO"]}}``
     reproduces Spec7DT <= 0.16.
+
+    ``gaia_mask`` takes a :class:`~Spec7DT.manipulation.mask.StarMaskConfig` for the star
+    mask based on the contamination of the galaxy light. ``bin`` is the side of square
+    bins, or a :class:`~Spec7DT.division.voronoi.VoronoiBinConfig` (also as
+    ``voronoi_config``) for Voronoi bins of equal S/N. These are made in the last step,
+    after the residual background and the cutout, which need the 2-D images.
     """
     checkpoint_manager = None
     completed_step_ids = ()
@@ -549,6 +577,7 @@ def execute_pipeline(
             ("background_config", background_config, None),
             ("error_model_config", error_model_config, None),
             ("unit_config", unit_config, None),
+            ("voronoi_config", voronoi_config, None),
         ):
             differs = value is not None if default is None else value != default
             if differs:
@@ -578,6 +607,7 @@ def execute_pipeline(
         manual_mask = resume_settings.get("manual_mask")
         gaia_mask = resume_settings.get("gaia_mask")
         bin = resume_settings.get("bin", 1)
+        voronoi_config = resume_settings.get("voronoi_config")
         box_size = resume_settings.get("box_size")
         cut_coeff = resume_settings.get("cut_coeff", 1.5)
         galaxy_metadata = resume_settings.get("galaxy_metadata")
@@ -657,6 +687,14 @@ def execute_pipeline(
             "non-legacy mode"
         )
     unit_config = normalize_unit_config(unit_config)
+    bin_size, voronoi_config = _resolve_binning(bin, voronoi_config)
+    use_voronoi = voronoi_config is not None and pipeline_config.enabled("bin")
+    if voronoi_config is not None and not use_voronoi:
+        emit_alert(
+            "the 'bin' step is switched off in processes, so the Voronoi binning is not done",
+            context="execute_pipeline",
+            dedupe_key=("voronoi-bin-disabled",),
+        )
     output_config = PipelineOutputConfig.from_value(output_config)
     if output_config.pdf_path is not None and not isinstance(plot_step, dict):
         raise ValueError("pdf_path requires plot_step to be a selector dictionary")
@@ -884,9 +922,9 @@ def execute_pipeline(
         step_id="deredden",
         mutates=("data", "error"),
     )
-    pipeline_config.enabled("bin") and pipeline1.add_step(
+    pipeline_config.enabled("bin") and not use_voronoi and pipeline1.add_step(
         Bin.do_binning,
-        config={"bin_size": int(bin)},
+        config={"bin_size": bin_size},
         step_name="Binning Image",
         step_id="bin",
         mutates=("data", "error", "header"),
@@ -924,9 +962,19 @@ def execute_pipeline(
     
     pipeline_config.enabled("cutout") and pipeline1.add_step(
         CutRegion.cutout_region,
+        # Voronoi bins are made of whole pixels.
+        config={"mask_method": "center"} if use_voronoi else None,
         step_name="Cutout Image",
         step_id="cutout_apply",
         mutates=("data", "error"),
+    )
+    use_voronoi and pipeline1.add_image_set_step(
+        VoronoiBinning.bin_image_set,
+        config={"voronoi_config": voronoi_config},
+        step_name="Voronoi Binning",
+        step_id="voronoi_bin",
+        mutates=("data", "error", "header"),
+        product_kind="voronoi_binning",
     )
 
     if checkpoint_manager is not None:
@@ -939,8 +987,11 @@ def execute_pipeline(
             "pipeline_config": asdict(pipeline_config),
             "trim_size": trim_size,
             "manual_mask": manual_mask,
-            "gaia_mask": gaia_mask,
-            "bin": int(bin),
+            "gaia_mask": (
+                gaia_mask.to_dict() if isinstance(gaia_mask, StarMaskConfig) else gaia_mask
+            ),
+            "bin": bin_size,
+            "voronoi_config": asdict(voronoi_config) if voronoi_config is not None else None,
             "box_size": box_size,
             "cut_coeff": cut_coeff,
             "galaxy_metadata": galaxy_metadata,

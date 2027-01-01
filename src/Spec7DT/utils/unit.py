@@ -10,6 +10,13 @@ from .reporting import emit_alert
 # Error assigned to pixels without a valid measurement (same as the Gaia-mask fill).
 INVALID_ERROR_FILL = 999.0
 
+
+def invalid_bin_errors(error):
+    """Entries without a usable error: not finite, <= 0, or ``INVALID_ERROR_FILL`` and above."""
+    error = np.asarray(error, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        return ~np.isfinite(error) | ~(error > 0) | (error >= INVALID_ERROR_FILL)
+
 # 7DT ADU -> mJy zero-point keys, first header match wins. ZP_TOT is the
 # total-flux (ePSF EE(5")-corrected) zero point; ZP_AUTO the Kron-aperture one.
 DEFAULT_7DT_ZP_KEYS = ("ZP_TOT", "ZP_AUTO")

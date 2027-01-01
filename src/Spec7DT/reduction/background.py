@@ -1661,6 +1661,11 @@ def _sky_region_residual(image_set, galaxy, observatories, config, error_config,
                 sigma_b=sigma_b, sigma_b_source=source, delta0=delta0,
                 ring_deviation=rings, err_chi_factor=factor,
             )
+            if bin_size == 1 and sigma_b is not None:
+                _pixel_sky_term(
+                    image_set, galaxy, observatory, band, residual, error, sky, chi,
+                    updated, band_diagnostics,
+                )
         image_set.update_header(updated, galaxy, observatory, band)
         if enough_sky:
             _update_background_header(
@@ -1679,6 +1684,52 @@ def _sky_region_residual(image_set, galaxy, observatories, config, error_config,
             )
         )
     return diagnostics
+
+
+def _pixel_sky_term(image_set, galaxy, observatory, band, residual, error, sky, chi,
+                    header, diagnostics):
+    """Cards of the independent and the coherent sky error per pixel (for Voronoi bins).
+
+    Square bins do not use them: there the scatter is measured on the bins themselves.
+    """
+    from ..division.binning import current_noise_correlation
+    from . import sky_region
+
+    if diagnostics["sigma_b_source"] == "header":
+        # The header value describes the sky level in 16-pixel blocks: coherent.
+        independent, coherent, source = 0.0, float(diagnostics["sigma_b"]), "header"
+    else:
+        correlation = current_noise_correlation(image_set, galaxy, observatory, band, header)
+        rho = np.ones((1, 1)) if correlation is None else np.asarray(correlation.rho, dtype=float)
+        independent, coherent, _ = sky_region.multiscale_sky_excess(
+            residual, error, sky, chi, rho
+        )
+        if coherent is not None:
+            coherent, source = float(np.sqrt(coherent)), "blocks"
+        else:
+            # Single pixels cannot tell the sky level from too small pixel errors.
+            value, note = sky_region.header_sigma_b(header)
+            coherent, source = (0.0, "none") if value is None else (float(value), "header")
+            independent = max(0.0, independent - coherent**2)
+            target = _target_name(galaxy, observatory, band)
+            emit_alert(
+                f"fewer than {sky_region.MIN_SKY_BLOCKS} complete sky blocks of 2x2 pixels; the "
+                "coherent sky error of Voronoi bins "
+                + (f"is not known ({note}) and is taken as 0" if value is None
+                   else "comes from the product header"),
+                context=target,
+                dedupe_key=("sky-region-few-blocks", target),
+            )
+    zero_level = max(coherent, diagnostics["ring_deviation"] or 0.0)
+    for key, value in (
+        ("SIGBUC", float(independent)), ("SIGBCOH", coherent), ("SIGBCSRC", source),
+        ("DELTA0C", float(zero_level)),
+    ):
+        header[key] = (value, sky_region.SKY_CARDS[key])
+    diagnostics.update(
+        sky_pixel_variance=float(independent), sky_coherent=coherent,
+        sky_coherent_source=source, sky_zero_level=float(zero_level),
+    )
 
 
 def residualBackgroundSubtraction(

@@ -28,6 +28,13 @@ value of the product header is used instead,
 pixel, scaled to one bin. Total rows use the zero-level term ``(N delta0)^2``
 instead, with ``delta0`` the larger of sigma_b and the largest clipped mean of
 the 1-R25-wide rings beyond ``r0`` after the constant is removed.
+
+Voronoi bins (0.19) have any number of pixels, so one sigma_b per pixel is not enough:
+the excess scatter of single pixels can be independent from pixel to pixel (an error map
+that is too small) or common to all of them (the sky level). On unbinned images the excess
+is therefore measured in sky blocks of 1, 2, 4 and 8 pixels (:func:`multiscale_sky_excess`)
+and split as ``c1 N + c2 N^2`` for N pixels: cards SIGBUC (c1), SIGBCOH (sqrt(c2)) and
+DELTA0C (the larger of sqrt(c2) and the ring deviation, for Total rows).
 """
 
 from __future__ import annotations
@@ -46,6 +53,9 @@ SKY_CLIP_SIGMA = 3.0
 SKY_VARIANCE_CLIP_SIGMA = 4.0
 SKY_CLIP_MAXITERS = 10
 MIN_LOCAL_SKY_PIXELS = 1000
+# Sky blocks [pixel] of the pixel/coherent split, and the fewest complete blocks of a size.
+SKY_BLOCK_SIZES = (1, 2, 4, 8)
+MIN_SKY_BLOCKS = 16
 RING_WIDTH_R25 = 1.0
 MIN_RING_BINS = 30
 # Source mask on the final grid (S/N stack of all bands).
@@ -64,6 +74,10 @@ SKY_CARDS = {
     "SIGBSRC": "Origin of SIGBGRID: local, header",
     "DELTA0": "Zero-level error per bin for Total rows",
     "ERRCHIF": "max(ERR_CHI, 1) applied to the bin errors",
+    "SIGBUC": "Independent sky excess variance per pixel (c1)",
+    "SIGBCOH": "Coherent sky error per pixel (sqrt c2)",
+    "SIGBCSRC": "Origin of SIGBCOH: blocks, header, none",
+    "DELTA0C": "Coherent zero-level error per pixel for Totals",
 }
 
 
@@ -236,6 +250,60 @@ def local_sigma_b(residual, error, chi):
     return float(np.sqrt(max(0.0, float(std) ** 2 - (chi or 1.0) ** 2 * stat)))
 
 
+def multiscale_sky_excess(residual, error, sky, chi, rho):
+    """Split the sky excess variance into an independent and a coherent part per pixel.
+
+    The sky is cut into complete ``m x m`` blocks of ``A = m^2`` pixels (sizes with at
+    least 16 of them). Their sums scatter more than the errors allow by
+
+        var_4sigma(sums) - ERR_CHI^2 median(V_stat) = c1 A + c2 A^2,
+
+    with ``V_stat`` the variance of a block with the noise correlation ``rho``. ``c1``
+    and ``c2`` (both >= 0) come from a least-squares fit weighted by ``sqrt(blocks) / A``.
+    Returns ``(c1, c2, {m: excess})``; ``c2`` is ``None`` when no size above one pixel has
+    enough blocks, and ``c1`` is then the excess of single pixels.
+    """
+    from scipy.optimize import nnls
+
+    from ..division.voronoi import correlated_bin_variances
+
+    residual = np.asarray(residual, dtype=np.float64)
+    error = np.asarray(error, dtype=np.float64)
+    ny, nx = sky.shape
+    yy, xx = np.indices(sky.shape)
+    excess, rows, values = {}, [], []
+    for size in SKY_BLOCK_SIZES:
+        rows_n, columns_n = ny // size, nx // size
+        if rows_n * columns_n < MIN_SKY_BLOCKS:
+            break
+        inside = sky & (yy < rows_n * size) & (xx < columns_n * size)
+        label = (yy // size) * columns_n + xx // size
+        complete = np.bincount(label[inside], minlength=rows_n * columns_n) == size**2
+        n_blocks = int(np.count_nonzero(complete))
+        if n_blocks < MIN_SKY_BLOCKS:
+            continue
+        rank = np.cumsum(complete) - 1
+        inside[inside] = complete[label[inside]]
+        blocks = np.full(sky.shape, -1, dtype=np.int64)
+        blocks[inside] = rank[label[inside]]
+        sums = np.bincount(blocks[inside], residual[inside], minlength=n_blocks)
+        stat = correlated_bin_variances(blocks, n_blocks, [error], [rho])[0]
+        _, _, std = sigma_clipped_stats(
+            sums, sigma=SKY_VARIANCE_CLIP_SIGMA, maxiters=SKY_CLIP_MAXITERS
+        )
+        area = float(size**2)
+        excess[size] = float(std) ** 2 - (chi or 1.0) ** 2 * float(np.median(stat))
+        weight = np.sqrt(n_blocks) / area
+        rows.append([weight * area, weight * area**2])
+        values.append(weight * excess[size])
+    if not any(size > 1 for size in excess):
+        return max(0.0, excess.get(1, 0.0)), None, excess
+    # Fit in units of the largest value: images in mJy can have variances near 1e-20.
+    scale = max(np.max(np.abs(values)), np.finfo(np.float64).tiny)
+    (independent, coherent), _ = nnls(np.array(rows), np.array(values) / scale)
+    return float(independent * scale), float(coherent * scale), excess
+
+
 def ring_deviation(residual, r_ell, sky, r0):
     """Largest |clipped mean| of 1-R25-wide rings beyond ``r0`` (constant removed)."""
     deviations = []
@@ -269,6 +337,7 @@ __all__ = [
     "galaxy_sky_ellipse",
     "header_sigma_b",
     "local_sigma_b",
+    "multiscale_sky_excess",
     "report_missing_ellipse",
     "ring_deviation",
     "valid_bins",

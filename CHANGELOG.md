@@ -4,6 +4,69 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [0.19.0] — 2027-01-01
+
+### Added
+- **Optimal band-consistent foreground-star masking (`StarMaskConfig`)**:
+  - `gaia_mask=StarMaskConfig(...)` (or `gaia_mask="contamination"` / `"auto"`)
+    determines whether each Gaia DR3 foreground star needs masking and its
+    optimal mask radius from the relative contamination threshold
+    `I_*(r) > sqrt((stat_sigma * sigma_stat)^2 + (contamination_tolerance * I_gal(r))^2)`
+    (default `contamination_tolerance=0.03`, `stat_sigma=2.0`), using the
+    actual statistical error map and a local curvature-aware galaxy background
+    fit with two-pass outer-annulus refinement for bright stars and wing
+    fitting for off-image or saturated/pre-masked cores.
+  - Confirmed foreground selection across all Gaia paths (`is_gaia_foreground_candidate`,
+    `match_reference_sources`, `build_gaia_reference`, `unmatched_gaia_records`,
+    `gaia_source_mask`): signed positive parallax (`Plx / e_Plx >= parallax_sigma`),
+    proper-motion significance (`PM / e_PM >= pm_sigma`), bright 2-parameter
+    fallback (`no_astrometry_gmag_max=13.5`), optional `gmag_max` and
+    `ruwe_max`, and galaxy-nucleus protection (`nucleus_protection_fwhm=1.0`).
+  - One unified 2-D mask per galaxy (`band_consistent=True`) is applied across
+    every band (`GALEX`, `7DT`, `SPHEREx`, etc.), preventing per-band partial
+    masking from distorting bin SEDs.
+  - PSF-scaled segmentation masking (`segmentation_npixels="auto"` and
+    `segmentation_psf_margin_fwhm=0.75`) in `py2dmask`.
+- **Configurable S/N cut (`ErrorModelConfig.min_snr`)**:
+  - `ErrorModelConfig(min_snr=...)` replaces the hardcoded `2.0` (`s > 0.5 F`)
+    catalogue S/N mask with a configurable scalar, `None`/`False` (no cut), or
+    per-observatory / per-band mapping (for example
+    `min_snr={"default": 2.0, "GALEX": None}` or `{"GALEX/FUV": None}`).
+  - Truly invalid pixels (`NaN`, `s <= 0`, `s >= 999`) are still set to `NaN`
+    before the cut; setting `min_snr=None` preserves low-S/N positive and
+    noise-fluctuated negative linear fluxes for unbiased linear-flux SED
+    fitting and `<GAL>_Total` sums.
+  - Recorded per band in `band_error_model` and the `<GAL>_ERRMODEL` FITS HDU
+    (`min_snr` column), and alerted when explicit mapping keys match no band.
+- **Correlated-noise adaptive 2-D Voronoi binning (`VoronoiBinConfig`)**:
+  - `execute_pipeline(..., bin=VoronoiBinConfig(target_snr=..., ...))` (or
+    `voronoi_config=...`) performs adaptive 2-D Voronoi tessellation with exact
+    `O(1)` incremental correlated-noise variance (`NoiseCorrelation`),
+    single-band, multi-band minimum (`combine="min"`), or inverse-variance
+    `"white"` (`combine="ivar"`) reference S/N, locked high-S/N 1-pixel bins,
+    S/N-guarded CVT/WVT relaxation, and strict single-component topological
+    contiguity around star-mask holes.
+  - Pipeline order automatically places `cutout_measure -> residual_background -> cutout_apply`
+    on the unbinned registered 2-D grid before `voronoi_bin`.
+  - Multi-scale sky-block (`1, 2, 4, 8 px`) variance decomposition
+    (`c1 * N_k + c2 * N_k^2`, cards `SIGBUC`, `SIGBCOH`, `SIGBCSRC`, `DELTA0C`)
+    prevents 1-pixel variance scatter or slightly underestimated error maps
+    from inflating multi-pixel Voronoi bin and `<GAL>_Total` background errors.
+  - FITS catalogues keep `<GAL>` (`id = <GAL>_0 .. <GAL>_{N_bins-1}`) unchanged
+    for downstream fitters (`GIGALE` / `pcigale`) while adding `<GAL>_VORBIN`
+    (`bin_id, x_cen, y_cen, ra, dec, n_pixels, area_arcsec2, ref_snr`) and
+    `<GAL>_BINMAP` (2-D `int32` WCS image), with full support across
+    `<GAL>_LAMEFF`, `<GAL>_Total`, `write_white_image`, `DrawGalaxy`,
+    `SedDrillSession`, and `CheckpointManager`.
+- Top-level lazy exports on `Spec7DT` for `ErrorModelConfig`,
+  `PipelineOutputConfig`, and `execute_pipeline`, alongside `StarMaskConfig`,
+  `VoronoiBinConfig`, `VoronoiBinResult`, `VoronoiBinning`, and
+  `read_catalog_voronoi`.
+
+### Fixed
+- `CutRegion.get_cutout_image`: boundary fractional-aperture weighting no longer
+  attenuates `INVALID_ERROR_FILL` (`999.0`) below the invalid-error threshold.
+
 ## [0.18.3] — 2026-12-28
 
 ### Changed (results)

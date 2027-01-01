@@ -12,6 +12,7 @@ from astropy.wcs import WCS
 from scipy.stats import percentileofscore
 
 # from ..utils.file_handler import GalaxyImageSet
+from ..utils.unit import invalid_bin_errors
 from ..utils.utility import useful_functions
 from ..utils.file_generator import (
     add_total_flux_rows,
@@ -116,6 +117,27 @@ class DrawGalaxy:
         selected = cls.select_images(image_set, galaxy=galaxy, obs=None, band=None)
         return cls._plot_selected_images(image_set, selected, step=step, show=show)
 
+    @staticmethod
+    def _display_image(image_set, galaxy, obs, band):
+        """Image to show, and its WCS header when that is not the band's own header.
+
+        Voronoi bins are shown as mean flux per pixel on the 2-D bin map; bins without a
+        valid error are empty.
+        """
+        im_data = image_set.data[galaxy][obs][band]
+        has_binning = getattr(image_set, "has_voronoi_binning", None)
+        if callable(has_binning) and has_binning(galaxy):
+            voronoi = image_set.get_voronoi_binning(galaxy)
+            if np.shape(im_data) == (1, voronoi.n_bins):
+                error = (
+                    (getattr(image_set, "error", None) or {})
+                    .get(galaxy, {}).get(obs, {}).get(band)
+                )
+                if error is not None and np.shape(error) == np.shape(im_data):
+                    im_data = np.where(invalid_bin_errors(error), np.nan, im_data)
+                return voronoi.paint_2d(im_data, per_pixel=True), voronoi.wcs_header
+        return im_data, None
+
     @classmethod
     def _plot_selected_images(cls, image_set, selected, step=None, show=True):
         m, n = useful_functions.find_rec(len(selected))
@@ -123,7 +145,7 @@ class DrawGalaxy:
         flat_axes = np.atleast_1d(axes).ravel()
 
         for ax, (galaxy, obs, band) in zip(flat_axes, selected):
-            im_data = image_set.data[galaxy][obs][band]
+            im_data, _ = cls._display_image(image_set, galaxy, obs, band)
             norm = ImageNormalize(
                 im_data,
                 interval=AsymmetricPercentileInterval(50., 99.8),
@@ -335,8 +357,9 @@ class DrawGalaxy:
     @classmethod
     def single_galaxy(cls, image_set, galaxy: str, obs: str, band: str,
                       compass=True, scale=True, step=None, show=True):
-        im_data = image_set.data[galaxy][obs][band]
-        im_hdr = image_set.header[galaxy][obs][band]
+        im_data, im_hdr = cls._display_image(image_set, galaxy, obs, band)
+        if im_hdr is None:
+            im_hdr = image_set.header[galaxy][obs][band]
         y, x = im_data.shape
         
         fig, ax = plt.subplots(1, 1, dpi=120, figsize=(9, 9), subplot_kw=dict(projection=WCS(im_hdr)))

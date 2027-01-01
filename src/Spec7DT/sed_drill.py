@@ -27,6 +27,8 @@ from .utils.file_generator import (
     galaxy_filter_columns,
     read_catalog_error_model,
 )
+from .division.voronoi import VORBIN_EXTNAME_SUFFIX, paint_bins, voronoi_results_from_hdul
+from .utils.unit import invalid_bin_errors
 
 
 _PIXEL_ID_PATTERN = re.compile(r"^(?P<galaxy>.+)_(?P<pixel>\d+)$")
@@ -87,6 +89,9 @@ class PixelSelection:
     color: str
     ra_deg: float | None = None
     dec_deg: float | None = None
+    # Voronoi bin of the pixel (its catalogue row) and the pixels of that bin.
+    bin_id: int | None = None
+    n_pixels: int = 1
 
 
 @dataclass(frozen=True)
@@ -102,7 +107,11 @@ class PixelSpectrum:
 
 
 class SedDrillSession:
-    """A validated single-galaxy source for interactive pixel SED exploration."""
+    """A validated single-galaxy source for interactive pixel SED exploration.
+
+    For a Voronoi-binned galaxy (``bin_map`` given) the images show the mean flux per
+    pixel of each bin, and the spectrum of a pixel is the integrated one of its bin.
+    """
 
     max_selections = len(_SELECTION_COLORS)
 
@@ -120,6 +129,10 @@ class SedDrillSession:
         invalid_values: Iterable[float] = _DEFAULT_INVALID_VALUES,
         source: str = "image_set",
         errors_include_systematic: bool = False,
+        bin_map: np.ndarray | None = None,
+        bin_n_pixels: np.ndarray | None = None,
+        bin_fluxes: Mapping[tuple[str, str], np.ndarray] | None = None,
+        bin_errors: Mapping[tuple[str, str], np.ndarray | None] | None = None,
     ):
         self.galaxy = str(galaxy)
         self.bands = tuple(bands)
@@ -136,6 +149,24 @@ class SedDrillSession:
         self._headers = dict(headers or {})
         self._catalog_data = catalog_data.copy(deep=True) if catalog_data is not None else None
         self._catalog_cache: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
+        self._bin_map = None
+        self._bin_n_pixels = None
+        if bin_map is not None:
+            self._bin_map = np.asarray(bin_map, dtype=np.int64)
+            if self._bin_map.shape != self.shape:
+                raise ValueError(
+                    f"The Voronoi bin map has shape {self._bin_map.shape}; expected {self.shape}."
+                )
+            self._bin_n_pixels = np.asarray(
+                np.bincount(self._bin_map[self._bin_map >= 0])
+                if bin_n_pixels is None
+                else bin_n_pixels,
+                dtype=np.int64,
+            )
+            if self._bin_map.max() >= self._bin_n_pixels.size:
+                raise ValueError("The Voronoi bin map has more bins than bin_n_pixels.")
+        self._bin_fluxes = dict(bin_fluxes or {})
+        self._bin_errors = dict(bin_errors or {})
         self._selections: list[PixelSelection] = []
         self._next_selection_id = 1
         self._active_band_index = 0
@@ -184,6 +215,8 @@ class SedDrillSession:
         reference_key: tuple[str, str] | None = None
         reference_header: fits.Header | None = None
         common_units: set[str] = set()
+        get_voronoi = getattr(image_set, "get_voronoi_binning", None)
+        voronoi = get_voronoi(galaxy) if callable(get_voronoi) else None
 
         for observatory, observatory_bands in data_tree[galaxy].items():
             for band, values in observatory_bands.items():
@@ -191,6 +224,11 @@ class SedDrillSession:
                 image = np.asarray(values)
                 if image.ndim != 2 or image.size == 0:
                     raise ValueError(f"{galaxy}/{observatory}/{band} must be a non-empty 2-D image.")
+                if voronoi is not None and image.shape != (1, voronoi.n_bins):
+                    raise ValueError(
+                        f"{galaxy}/{observatory}/{band} has shape {image.shape}; expected "
+                        f"(1, {voronoi.n_bins}) for its Voronoi bins."
+                    )
                 if expected_shape is None:
                     expected_shape = tuple(int(value) for value in image.shape)
                     reference_key = key
@@ -254,13 +292,44 @@ class SedDrillSession:
                 stacklevel=2,
             )
 
-        cls._validate_wcs_alignment(
-            reference_header,
-            header_map,
-            expected_shape,
-            strict_wcs=strict_wcs,
-            reference_key=reference_key,
-        )
+        voronoi_arguments: dict[str, Any] = {}
+        if voronoi is None:
+            cls._validate_wcs_alignment(
+                reference_header,
+                header_map,
+                expected_shape,
+                strict_wcs=strict_wcs,
+                reference_key=reference_key,
+            )
+        else:
+            # The bands share the grid of the bin map; their own headers have no WCS.
+            expected_shape = voronoi.shape_2d
+            reference_header = voronoi.wcs_header
+            # Invalid bins (e.g. with a masked pixel in a band) hold only part of the light:
+            # no flux, as in the catalogue.
+            bin_fluxes, bin_errors = {}, {}
+            for key, image in image_map.items():
+                flux, error = image[0].astype(float), error_map.get(key)
+                if error is not None:
+                    error = error[0].astype(float)
+                    invalid = invalid_bin_errors(error)
+                    flux[invalid] = np.nan
+                    error[invalid] = np.nan
+                bin_fluxes[key], bin_errors[key] = flux, error
+            image_map = {
+                key: voronoi.paint_2d(values, per_pixel=True)
+                for key, values in bin_fluxes.items()
+            }
+            error_map = {
+                key: None if values is None else voronoi.paint_2d(values, per_pixel=True)
+                for key, values in bin_errors.items()
+            }
+            voronoi_arguments = {
+                "bin_map": voronoi.bin_map,
+                "bin_n_pixels": voronoi.n_pixels,
+                "bin_fluxes": bin_fluxes,
+                "bin_errors": bin_errors,
+            }
         cls._warn_if_psf_status_unknown(image_set, galaxy)
         ordered = cls._sort_bands(cls._with_fractions(band_info, fractions))
         return cls(
@@ -273,6 +342,7 @@ class SedDrillSession:
             reference_header=reference_header,
             invalid_values=invalid_values,
             source="image_set",
+            **voronoi_arguments,
         )
 
     @classmethod
@@ -312,6 +382,14 @@ class SedDrillSession:
         if not bands:
             raise ValueError("Drilling metadata contains no filter definitions.")
         fractions = cls._systematic_fractions(error_model, selected_galaxy)
+        voronoi_arguments = {}
+        if str(metadata.get("flatten_order", "C")).upper() == "VORONOI":
+            if "voronoi_bin_map" not in metadata:
+                raise ValueError("Drilling metadata of a Voronoi catalogue has no bin map.")
+            voronoi_arguments = {
+                "bin_map": np.asarray(metadata["voronoi_bin_map"], dtype=np.int32),
+                "bin_n_pixels": np.asarray(metadata["voronoi_n_pixels"], dtype=np.int32),
+            }
         return cls(
             galaxy=selected_galaxy,
             bands=cls._sort_bands(cls._with_fractions(bands, fractions)),
@@ -321,7 +399,23 @@ class SedDrillSession:
             invalid_values=metadata.get("invalid_values", _DEFAULT_INVALID_VALUES),
             source="catalog",
             errors_include_systematic=bool(fractions),
+            **voronoi_arguments,
         )
+
+    @property
+    def is_voronoi(self) -> bool:
+        """Whether the galaxy is Voronoi binned."""
+        return self._bin_map is not None
+
+    @property
+    def bin_map(self) -> np.ndarray | None:
+        """Bin id of every pixel (-1 outside the bins), or ``None``."""
+        return self._bin_map
+
+    @property
+    def n_bins(self) -> int | None:
+        """Number of Voronoi bins, or ``None``."""
+        return None if self._bin_n_pixels is None else int(self._bin_n_pixels.size)
 
     @property
     def selections(self) -> tuple[PixelSelection, ...]:
@@ -365,15 +459,27 @@ class SedDrillSession:
         return self._errors.get(info.key)
 
     def select_pixel(self, x: float, y: float, *, mode: str = "replace") -> PixelSelection:
-        """Select the nearest pixel, replacing or adding to current selections."""
+        """Select the nearest pixel, replacing or adding to current selections.
+
+        On a Voronoi-binned galaxy this selects the bin of the pixel.
+        """
         if mode not in {"replace", "add"}:
             raise ValueError("mode must be 'replace' or 'add'.")
         x_index, y_index = self._coerce_pixel(x, y)
+        flat_index = y_index * self.shape[1] + x_index
+        bin_id, n_pixels = None, 1
+        if self.is_voronoi:
+            bin_id = int(self._bin_map[y_index, x_index])
+            if bin_id < 0:
+                raise ValueError(
+                    f"Pixel ({x_index}, {y_index}) lies outside Voronoi bins (unbinned/masked)."
+                )
+            flat_index, n_pixels = bin_id, int(self._bin_n_pixels[bin_id])
         if mode == "replace":
             self.clear_selections()
         else:
             for selection in self._selections:
-                if selection.x == x_index and selection.y == y_index:
+                if selection.flat_index == flat_index:
                     return selection
         if len(self._selections) >= self.max_selections:
             raise ValueError(
@@ -384,8 +490,10 @@ class SedDrillSession:
             selection_id=self._next_selection_id,
             x=x_index,
             y=y_index,
-            flat_index=y_index * self.shape[1] + x_index,
+            flat_index=flat_index,
             color=_SELECTION_COLORS[len(self._selections)],
+            bin_id=bin_id,
+            n_pixels=n_pixels,
             **self._sky_position(x_index, y_index),
         )
         self._next_selection_id += 1
@@ -423,6 +531,13 @@ class SedDrillSession:
         flux = np.empty(len(self.bands), dtype=float)
         raw_error = np.empty(len(self.bands), dtype=float)
         for index, info in enumerate(self.bands):
+            if self.is_voronoi:
+                bin_flux, bin_error = self._bin_values(info)
+                flux[index] = float(bin_flux[resolved.bin_id])
+                raw_error[index] = (
+                    np.nan if bin_error is None else float(bin_error[resolved.bin_id])
+                )
+                continue
             image = self.image_for_band(info)
             uncertainty = self.error_for_band(info)
             flux[index] = float(image[resolved.y, resolved.x])
@@ -535,6 +650,20 @@ class SedDrillSession:
         if info.flux_column not in self._catalog_data.columns:
             raise ValueError(f"Catalog is missing drilling flux column '{info.flux_column}'.")
 
+        if self.is_voronoi:
+            bin_flux, bin_error = self._bin_values(info)
+            invalid = np.asarray(self.invalid_values, dtype=float)
+            maps = tuple(
+                paint_bins(
+                    self._bin_map,
+                    np.where(np.isin(values, invalid), np.nan, values),
+                    self._bin_n_pixels,
+                )
+                for values in (bin_flux, bin_error)
+            )
+            self._catalog_cache[info.key] = maps
+            return maps
+
         science = np.full(self.shape, np.nan, dtype=float)
         uncertainty = np.full(self.shape, np.nan, dtype=float)
         error_values = (
@@ -558,6 +687,34 @@ class SedDrillSession:
                 )
         self._catalog_cache[info.key] = (science, uncertainty)
         return self._catalog_cache[info.key]
+
+    def _bin_values(self, info: BandInfo) -> tuple[np.ndarray, np.ndarray | None]:
+        """Integrated flux and error of every Voronoi bin of a band."""
+        if info.key not in self._bin_fluxes:
+            if self._catalog_data is None:
+                raise RuntimeError("The session has no Voronoi bin values for this band.")
+            if info.flux_column not in self._catalog_data.columns:
+                raise ValueError(f"Catalog is missing drilling flux column '{info.flux_column}'.")
+            indices = [
+                self._catalog_pixel_index(identifier)
+                for identifier in self._catalog_data["id"].astype(str)
+            ]
+            rows = np.array([index is not None for index in indices], dtype=bool)
+            bins = np.array([index for index in indices if index is not None], dtype=np.int64)
+            if bins.size and bins.max() >= self.n_bins:
+                raise ValueError("Catalogue rows do not match the Voronoi bin map.")
+
+            def per_bin(column):
+                values = np.full(self.n_bins, np.nan)
+                if column in self._catalog_data.columns:
+                    values[bins] = pd.to_numeric(
+                        self._catalog_data.loc[rows, column], errors="coerce"
+                    ).to_numpy(dtype=float)
+                return values
+
+            self._bin_fluxes[info.key] = per_bin(info.flux_column)
+            self._bin_errors[info.key] = per_bin(info.error_column)
+        return self._bin_fluxes[info.key], self._bin_errors.get(info.key)
 
     def _catalog_pixel_index(self, identifier: str) -> int | None:
         match = _PIXEL_ID_PATTERN.fullmatch(str(identifier))
@@ -755,6 +912,14 @@ class SedDrillSession:
             selected_galaxy = cls._select_catalog_galaxy(meta_frame, galaxy)
             row = meta_frame.loc[meta_frame["galaxy"].astype(str) == selected_galaxy].iloc[0]
             metadata = cls._metadata_from_fits_row(row, filter_frame, selected_galaxy)
+            if metadata["flatten_order"].upper() == "VORONOI":
+                voronoi = voronoi_results_from_hdul(hdul).get(selected_galaxy)
+                if voronoi is None:
+                    raise ValueError(
+                        f"FITS catalog has no Voronoi bin map for galaxy '{selected_galaxy}'."
+                    )
+                metadata["voronoi_bin_map"] = voronoi.bin_map
+                metadata["voronoi_n_pixels"] = voronoi.n_pixels
 
             parts = []
             for hdu in hdul[1:]:
@@ -762,7 +927,9 @@ class SedDrillSession:
                     continue
                 if str(hdu.name).upper() in {"DRILLMETA", "DRILLFILTERS"}:
                     continue
-                if str(hdu.name).upper().endswith(ERROR_MODEL_EXTNAME_SUFFIX):
+                if str(hdu.name).upper().endswith(
+                    (ERROR_MODEL_EXTNAME_SUFFIX, VORBIN_EXTNAME_SUFFIX)
+                ):
                     continue
                 if LAMEFF_EXTNAME_SUFFIX in str(hdu.name).upper():
                     # Effective-wavelength tables (0.18) are not flux tables.

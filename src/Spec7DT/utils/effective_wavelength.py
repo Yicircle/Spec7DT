@@ -262,17 +262,41 @@ def bin_maps(maps, flux, bin_size, grid="native"):
     ``flux`` and the maps are already cropped to whole blocks. Weights are
     ``max(flux, 0)`` over pixels with finite flux and finite ``lam_eff``.
     """
+    ny, nx = np.shape(flux)
+    by, bx = ny // bin_size, nx // bin_size
+
+    def block_sum(array):
+        return array.reshape(by, bin_size, bx, bin_size).sum(axis=(1, 3))
+
+    return _combine_maps(maps, flux, block_sum, (by, bx), grid)
+
+
+def voronoi_bin_maps(maps, flux, bin_map, n_bins, grid="native"):
+    """Combine pixel maps into Voronoi bins; the result has shape ``(1, n_bins)``.
+
+    ``bin_map`` has the shape of ``flux``, with -1 outside the bins. The weights are those
+    of :func:`bin_maps`.
+    """
+    bin_map = np.asarray(bin_map)
+    if bin_map.shape != np.shape(flux):
+        raise ValueError(f"flux shape {np.shape(flux)} differs from the bin map {bin_map.shape}")
+    inside = bin_map >= 0
+    labels = bin_map[inside]
+
+    def bin_sum(array):
+        return np.bincount(labels, array[inside], minlength=int(n_bins))[None, :]
+
+    return _combine_maps(maps, flux, bin_sum, (1, int(n_bins)), grid)
+
+
+def _combine_maps(maps, flux, block_sum, shape, grid):
+    """Flux-weighted maps of the bins that ``block_sum`` adds up (``shape`` of them)."""
     flux = np.asarray(flux, dtype=np.float64)
     lam = np.asarray(maps["lam_eff"], dtype=np.float64)
     bw = np.asarray(maps["bw_eff"], dtype=np.float64)
     std = np.asarray(maps["lam_std"], dtype=np.float64)
     if flux.shape != lam.shape:
         raise ValueError(f"flux shape {flux.shape} differs from the map shape {lam.shape}")
-    ny, nx = flux.shape
-    by, bx = ny // bin_size, nx // bin_size
-
-    def block_sum(array):
-        return array.reshape(by, bin_size, bx, bin_size).sum(axis=(1, 3))
 
     usable = np.isfinite(lam) & np.isfinite(flux)
     with np.errstate(invalid="ignore"):
@@ -287,7 +311,7 @@ def bin_maps(maps, flux, bin_size, grid="native"):
         w = np.where(valid, weight, 0.0)
         wsum = block_sum(w)
         n = block_sum(valid.astype(np.float64))
-        result = np.full((by, bx), np.nan)
+        result = np.full(shape, np.nan)
         with np.errstate(invalid="ignore", divide="ignore"):
             use_w = weighted & (wsum > 0)
             result[use_w] = block_sum(w * values)[use_w] / wsum[use_w]
@@ -304,7 +328,7 @@ def bin_maps(maps, flux, bin_size, grid="native"):
     with np.errstate(invalid="ignore"):
         std_bin = np.sqrt(np.maximum(moment - lam_for_std * lam_for_std, 0.0))
 
-    flag = np.full((by, bx), np.nan)
+    flag = np.full(shape, np.nan)
     flag[weighted] = FLAG_WEIGHTED
     flag[unweighted] = FLAG_UNWEIGHTED
     return BinnedWavelengthMaps(
@@ -328,6 +352,23 @@ def bin_wavelength_maps(image_set, galaxy, observatory, band, flux, header, bin_
     (pre-binning) header. Bands without a map record are left alone; a record that
     cannot be read gives an alert and no maps.
     """
+    return _store_binned_maps(
+        image_set, galaxy, observatory, band, flux, header,
+        lambda maps, grid: bin_maps(maps, flux, int(bin_size), grid=grid),
+    )
+
+
+def voronoi_bin_wavelength_maps(
+    image_set, galaxy, observatory, band, flux, header, bin_map, n_bins
+):
+    """Like :func:`bin_wavelength_maps`, for the Voronoi bins of ``bin_map``."""
+    return _store_binned_maps(
+        image_set, galaxy, observatory, band, flux, header,
+        lambda maps, grid: voronoi_bin_maps(maps, flux, bin_map, n_bins, grid=grid),
+    )
+
+
+def _store_binned_maps(image_set, galaxy, observatory, band, flux, header, combine):
     record = band_record(image_set, galaxy, observatory, band)
     if record is None:
         return None
@@ -337,7 +378,7 @@ def bin_wavelength_maps(image_set, galaxy, observatory, band, flux, header, bin_
     target = _label(galaxy, observatory, band)
     try:
         maps, grid = sample_native_maps(record, header, np.shape(flux))
-        binned = bin_maps(maps, flux, int(bin_size), grid=grid)
+        binned = combine(maps, grid)
     except Exception as exc:
         emit_alert(
             f"the effective-wavelength maps of {target} could not be read from "
@@ -376,6 +417,9 @@ def catalogue_maps(image_set, galaxy, observatory, band, header, shape):
             context=target,
             dedupe_key=("lameff-shape-catalogue", target),
         )
+        return None
+    if str((header or {}).get("BINMODE", "")).upper() == "VORONOI":
+        # The bins are not image pixels; without stored maps there is nothing to sample.
         return None
     record = band_record(image_set, galaxy, observatory, band)
     if record is None:

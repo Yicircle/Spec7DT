@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -92,6 +93,10 @@ _SPHEREX_COMPONENT_HEADER_KEYS = {
 }
 
 
+# Sky background term of Voronoi bins, per pixel (see ``_band_voronoi_background``).
+_VORONOI_SKY_KEYS = ("sky_pixel_variance", "sky_coherent", "sky_zero_level")
+
+
 class ErrorModelMetadata(dict):
     """Catalogue error-model metadata (a plain JSON-like dict; treat as read-only).
 
@@ -99,6 +104,12 @@ class ErrorModelMetadata(dict):
     mapping is shared instead of copied so that large per-band ``rho`` lists do
     not slow down column access.
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # {(galaxy, flux column): 2-D error map} under the Voronoi bins of catalogues made
+        # in this session, for exact total errors. Not in the mapping: never written.
+        self.pixel_errors = {}
 
     def __deepcopy__(self, memo):
         return self
@@ -124,7 +135,8 @@ class inputGenerator:
 
         ``<band>_err`` is the statistical error map combined in quadrature with
         the band's fractional systematic error (``ErrorModelConfig``); the S/N
-        mask uses the statistical error. The per-band error model is stored in
+        mask (``ErrorModelConfig.min_snr``, 2 by default) uses the statistical
+        error. The per-band error model is stored in
         ``df.attrs[ERROR_MODEL_KEY]``.
         """
         metadata_resolver = metadata_resolver or GalaxyMetadataResolver()
@@ -133,6 +145,9 @@ class inputGenerator:
         ordered_data_columns = []
         galaxy_models = {}
         invalid_counts = {}
+        used_bands = []
+        # Pixel errors under the Voronoi bins, {(galaxy, flux column): 2-D map} (0.19).
+        pixel_errors = {}
         # Per galaxy: (kept flat pixel indices, {flux column: binned maps}) (0.18, 14a).
         wavelength_sources = {}
 
@@ -143,6 +158,7 @@ class inputGenerator:
             band_wavelengths = {}
             expected_size = None
             galaxy_shape = None
+            voronoi = _voronoi_binning(image_set, galaxy)
 
             for observatory, bands in observatories.items():
                 for band, values in bands.items():
@@ -175,10 +191,21 @@ class inputGenerator:
                     error_column = f"{flux_column}_err"
                     data_dict[flux_column] = flat_values
                     data_dict[error_column] = flat_error
-                    column_pairs.append((flux_column, error_column))
+                    column_pairs.append((observatory, band, flux_column, error_column))
                     band_models[flux_column] = band_error_model(
                         image_set, galaxy, observatory, band, config
                     )
+                    if voronoi is not None:
+                        if values.shape != (1, voronoi.n_bins):
+                            raise ValueError(
+                                f"{path} has shape {values.shape}; expected "
+                                f"(1, {voronoi.n_bins}) for the Voronoi bins of '{galaxy}'."
+                            )
+                        pixel_error = image_set.get_voronoi_pixel_error(
+                            galaxy, observatory, band
+                        )
+                        if pixel_error is not None:
+                            pixel_errors[(str(galaxy), flux_column)] = pixel_error
                     wavelength_maps = catalogue_maps(
                         image_set,
                         galaxy,
@@ -208,13 +235,15 @@ class inputGenerator:
                     local_df[column] = local_df[column].astype(dtype)
                 local_df[column] = local_df[column].astype("float32")
 
-            flux_columns = [flux_column for flux_column, _ in column_pairs]
+            flux_columns = [flux_column for _, _, flux_column, _ in column_pairs]
             if flux_columns:
-                flux_cut = ((local_df[flux_columns] > 0).sum(axis=1)
-                            >= (len(flux_columns) / 2))
-                local_df = local_df.loc[flux_cut].copy()
+                # Voronoi bins all stay, one row per bin of the bin map.
+                if voronoi is None:
+                    flux_cut = ((local_df[flux_columns] > 0).sum(axis=1)
+                                >= (len(flux_columns) / 2))
+                    local_df = local_df.loc[flux_cut].copy()
 
-                for flux_column, error_column in column_pairs:
+                for observatory, band, flux_column, error_column in column_pairs:
                     # Invalid pixels (0.18, P3) become NaN before the S/N mask and
                     # the floor, which would pass 0 +- 0 and give err = f_sys |F|.
                     flux = local_df[flux_column].to_numpy(dtype=np.float64)
@@ -234,14 +263,20 @@ class inputGenerator:
                     # Sky background term (0.18, opt-in): max(ERR_CHI, 1) and sigma_b
                     # are part of the statistical error, also for the S/N mask.
                     band_model = band_models[flux_column]
-                    if band_model.get("sigma_b") or band_model.get("err_chi_factor", 1.0) != 1.0:
+                    if _has_background_term(band_model, voronoi is not None):
                         stat = local_df[error_column].to_numpy(dtype=np.float64)
-                        local_df[error_column] = _apply_background_term(stat, band_model).astype(
-                            np.float32
-                        )
-                    # S/N mask on the statistical error only.
-                    mask = local_df[error_column] > 0.5 * local_df[flux_column]
-                    local_df.loc[mask, [flux_column, error_column]] = np.nan
+                        local_df[error_column] = _apply_background_term(
+                            stat, band_model, None if voronoi is None else voronoi.n_pixels
+                        ).astype(np.float32)
+                    # S/N mask on the statistical error only. Without one, faint and
+                    # negative linear fluxes stay in the catalogue.
+                    snr_limit = config.min_snr_for(observatory, band)
+                    if snr_limit is not None:
+                        with np.errstate(invalid="ignore"):
+                            mask = local_df[error_column] > (
+                                (1.0 / float(snr_limit)) * local_df[flux_column]
+                            )
+                        local_df.loc[mask, [flux_column, error_column]] = np.nan
                     fraction_sq = _systematic_fraction_sq(band_models[flux_column])
                     if fraction_sq > 0:
                         flux = local_df[flux_column].to_numpy(dtype=np.float64)
@@ -250,14 +285,30 @@ class inputGenerator:
                             stat * stat + fraction_sq * flux * flux
                         ).astype(np.float32)
 
+            used_bands.extend((observatory, band) for observatory, band, *_ in column_pairs)
             galaxy_frames.append(local_df)
-            galaxy_models[str(galaxy)] = {"shape": galaxy_shape, "bands": band_models}
+            galaxy_models[str(galaxy)] = {
+                "shape": galaxy_shape,
+                **_voronoi_galaxy_model(voronoi),
+                "bands": band_models,
+            }
             if band_wavelengths:
                 wavelength_sources[str(galaxy)] = (
                     local_df["id"].tolist(),
                     local_df.index.to_numpy(),
                     band_wavelengths,
                 )
+
+        unused = config.unmatched_min_snr_keys(used_bands) if used_bands else []
+        if unused:
+            emit_alert(
+                f"ErrorModelConfig.min_snr entries without a band in the images: "
+                f"{', '.join(unused)}. They have no effect, and bands meant by them keep the "
+                "other limits. Bands: "
+                + ", ".join(dict.fromkeys(f"{o}/{b}" for o, b in used_bands)),
+                context="min_snr",
+                dedupe_key=("min-snr-unmatched", tuple(unused)),
+            )
 
         if galaxy_frames:
             df = pd.concat(galaxy_frames, ignore_index=True, sort=False)
@@ -269,6 +320,10 @@ class inputGenerator:
         column_names = get_catalog_columns(cat_type, ordered_data_columns)
         df.rename(columns=column_names, inplace=True)
         error_model = _catalog_error_model(galaxy_models, column_names, config)
+        error_model.pixel_errors = {
+            (galaxy, column_names.get(column, column)): error
+            for (galaxy, column), error in pixel_errors.items()
+        }
 
         # Consolidate the many flux/error blocks before adding metadata columns.
         df = df.copy()
@@ -458,8 +513,9 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
     ``f_sys_plane`` (independent between bands), ``f_sys_group`` (common to all
     bands of ``group``), ``group``, ``detector``, ``rho`` (nested list),
     ``rho_total``, ``rho_source``/``rho_reason`` (the band's RHOSRC/RHOWHY cards),
-    ``fraction_source`` and ``product_noise`` (noise cards of the product's
-    ``_err`` header and NOISECOR HDU, :mod:`Spec7DT.noise.product_cards`).
+    ``fraction_source``, ``product_noise`` (noise cards of the product's
+    ``_err`` header and NOISECOR HDU, :mod:`Spec7DT.noise.product_cards`) and
+    ``min_snr`` (the catalogue S/N cut, ``None`` without one).
     """
     config = ErrorModelConfig.from_value(config)
     header = _image_tree_value(image_set, "header", galaxy, observatory, band)
@@ -500,7 +556,81 @@ def band_error_model(image_set, galaxy, observatory, band, config=None):
         **zero_point,
         "product_noise": product_noise_cards(header),
         **_band_extinction(header),
+        **_band_voronoi_total(header),
+        "min_snr": config.min_snr_for(observatory, band),
     }
+
+
+def _voronoi_binning(image_set, galaxy):
+    """The galaxy's Voronoi bins (0.19), or ``None`` for images on a pixel grid."""
+    has_binning = getattr(image_set, "has_voronoi_binning", None)
+    if not callable(has_binning) or not has_binning(galaxy):
+        return None
+    return image_set.get_voronoi_binning(galaxy)
+
+
+def _voronoi_galaxy_model(voronoi):
+    """Error-model keys of a Voronoi-binned galaxy: the 2-D geometry of its rows."""
+    if voronoi is None:
+        return {}
+    return {
+        "bin_mode": "voronoi",
+        "shape_2d": list(voronoi.shape_2d),
+        "voronoi_bin_map": np.asarray(voronoi.bin_map).tolist(),
+        "voronoi_n_pixels": np.asarray(voronoi.n_pixels).tolist(),
+    }
+
+
+def _band_voronoi_total(header):
+    """Total statistical error, number of valid bins and sky term of a Voronoi-binned band."""
+    if str(_header_get(header, "BINMODE") or "").strip().upper() != "VORONOI":
+        return {}
+    n_bins = int(_header_get(header, "NBINS") or 0)
+    return {
+        "voronoi_total_stat": _finite_float(_header_get(header, "VBTOTERR")),
+        "voronoi_n_valid": n_bins - int(_header_get(header, "NBININV") or 0),
+        **_band_voronoi_background(header),
+    }
+
+
+class _VoronoiRows:
+    """2-D geometry of the catalogue rows of one Voronoi-binned galaxy."""
+
+    def __init__(self, galaxy_model, bin_ids):
+        self.bin_map = np.asarray(
+            galaxy_model["voronoi_bin_map"], dtype=np.int64
+        ).reshape([int(value) for value in galaxy_model["shape_2d"]])
+        self.bin_ids = np.asarray(bin_ids, dtype=np.int64)
+        self.n_pixels = np.asarray(
+            galaxy_model["voronoi_n_pixels"], dtype=np.float64
+        )[self.bin_ids]
+
+    def total_variance(self, stat, band_model, rho, pixel_error=None):
+        """Correlated variance of the sum of the rows with a finite ``stat``.
+
+        Exact with the pixel errors (catalogues in memory) or when all valid bins are
+        there; otherwise every bin gets one pixel error that gives back its own error.
+        """
+        from ..division.voronoi import unit_sigma_map
+
+        valid = np.isfinite(stat)
+        bin_ids = self.bin_ids[valid]
+        if pixel_error is not None and np.shape(pixel_error) == self.bin_map.shape:
+            sigma = np.where(
+                np.isin(self.bin_map, bin_ids), np.asarray(pixel_error, dtype=np.float64), np.nan
+            )
+        else:
+            total = band_model.get("voronoi_total_stat")
+            if total is not None and bin_ids.size == band_model.get("voronoi_n_valid"):
+                return float(total) ** 2
+            sigma = unit_sigma_map(self.bin_map, self.bin_map.shape, bin_ids, stat[valid], rho)
+        return region_variance(sigma, None, rho, clip=False)
+
+
+def _voronoi_rows(galaxy_model, bin_ids):
+    if (galaxy_model or {}).get("bin_mode") != "voronoi":
+        return None
+    return _VoronoiRows(galaxy_model, bin_ids)
 
 
 def _band_extinction(header):
@@ -524,7 +654,8 @@ def _band_background_term(header):
 
     ``sigma_b`` (per bin, final unit) is added to the bin errors with
     ``err_chi_factor = max(ERR_CHI, 1)``; ``delta0`` is the zero-level error per bin
-    of Total rows. All ``None`` (factor 1) when the term is not used.
+    of Total rows. All ``None`` (factor 1) when the term is not used. Voronoi bins use
+    the terms of :func:`_band_voronoi_background` instead.
     """
     factor = _finite_float(_header_get(header, "ERRCHIF"))
     sigma_b = _finite_float(_header_get(header, "SIGBGRID"))
@@ -537,16 +668,61 @@ def _band_background_term(header):
     }
 
 
-def _apply_background_term(stat, band_model):
+def _band_voronoi_background(header):
+    """Sky background term of Voronoi bins (0.19), per pixel of the bin map.
+
+    A bin of N pixels gets the variance ``sky_pixel_variance N + (sky_coherent N)^2``, a
+    Total ``sky_pixel_variance N + (sky_zero_level N)^2``.
+    """
+    independent = _finite_float(_header_get(header, "SIGBUC"))
+    coherent = _finite_float(_header_get(header, "SIGBCOH"))
+    zero_level = _finite_float(_header_get(header, "DELTA0C"))
+    sigma_b = _finite_float(_header_get(header, "SIGBGRID"))
+    if independent is None and sigma_b is not None:
+        # Images whose sky step ran before 0.19: only the single-pixel scatter is known.
+        from_header = str(_header_get(header, "SIGBSRC") or "").strip() == "header"
+        independent, coherent = (0.0, sigma_b) if from_header else (sigma_b ** 2, 0.0)
+        zero_level = coherent
+        emit_alert(
+            "the sky step of these images ran before Spec7DT 0.19 and did not measure the "
+            "coherent sky error; the Voronoi bin errors use "
+            + ("the header sigma_b as coherent" if from_header
+               else "sigma_b as independent between pixels, so they may be too small")
+            + ". Run the background step again",
+            context=str(_header_get(header, "OBJECT") or "voronoi"),
+            dedupe_key=("voronoi-old-sky-term", from_header),
+        )
+    return {
+        "sky_pixel_variance": independent,
+        "sky_coherent": coherent,
+        "sky_zero_level": zero_level,
+    }
+
+
+def _has_background_term(band_model, voronoi=False):
+    keys = ("sky_pixel_variance", "sky_coherent") if voronoi else ("sigma_b",)
+    return any(band_model.get(key) for key in keys) or (
+        float(band_model.get("err_chi_factor") or 1.0) != 1.0
+    )
+
+
+def _background_variance(band_model, n_pixels=None):
+    """Sky variance per row: sigma_b^2, or c1 N + c2 N^2 for Voronoi bins of N pixels."""
+    if n_pixels is None:
+        return float(band_model.get("sigma_b") or 0.0) ** 2
+    n_pixels = np.asarray(n_pixels, dtype=np.float64)
+    return (
+        float(band_model.get("sky_pixel_variance") or 0.0) * n_pixels
+        + (float(band_model.get("sky_coherent") or 0.0) * n_pixels) ** 2
+    )
+
+
+def _apply_background_term(stat, band_model, n_pixels=None):
     """Bin errors with the sky background term: sqrt(f^2 s^2 + sigma_b^2) (0.18)."""
-    factor = float(band_model.get("err_chi_factor") or 1.0)
-    sigma_b = band_model.get("sigma_b")
-    if factor == 1.0 and not sigma_b:
+    if not _has_background_term(band_model, n_pixels is not None):
         return stat
-    variance = (factor * stat) ** 2
-    if sigma_b:
-        variance = variance + float(sigma_b) ** 2
-    return np.sqrt(variance)
+    factor = float(band_model.get("err_chi_factor") or 1.0)
+    return np.sqrt((factor * stat) ** 2 + _background_variance(band_model, n_pixels))
 
 
 def _band_zero_point(header):
@@ -581,7 +757,11 @@ def _catalog_error_model(galaxy_models, column_names, config):
             entry = dict(band_model)
             entry["error_column"] = column_names.get(f"{raw_flux}_err", f"{raw_flux}_err")
             bands[column_names.get(raw_flux, raw_flux)] = entry
-        galaxies[galaxy] = {"shape": list(galaxy_model["shape"]), "bands": bands}
+        galaxies[galaxy] = {
+            **{key: value for key, value in galaxy_model.items() if key != "bands"},
+            "shape": list(galaxy_model["shape"]),
+            "bands": bands,
+        }
     return ErrorModelMetadata(
         version=ERROR_MODEL_VERSION,
         systematic_errors=bool(config.systematic_errors),
@@ -648,16 +828,13 @@ def _recover_statistical_error(flux, error, fraction_sq):
     return stat
 
 
-def _recover_propagated_error(flux, error, band_model):
+def _recover_propagated_error(flux, error, band_model, n_pixels=None):
     """Statistical error before the sky background term (rho-propagated part only)."""
     stat = _recover_statistical_error(flux, error, _systematic_fraction_sq(band_model))
-    factor = float(band_model.get("err_chi_factor") or 1.0)
-    sigma_b = band_model.get("sigma_b")
-    if factor == 1.0 and not sigma_b:
+    if not _has_background_term(band_model, n_pixels is not None):
         return stat
-    variance = stat ** 2
-    if sigma_b:
-        variance = np.maximum(variance - float(sigma_b) ** 2, 0.0)
+    factor = float(band_model.get("err_chi_factor") or 1.0)
+    variance = np.maximum(stat ** 2 - _background_variance(band_model, n_pixels), 0.0)
     return np.sqrt(variance) / factor
 
 
@@ -670,23 +847,30 @@ def _is_white(rho):
 
 
 def _modelled_total_error(flux, error, pixel_index, shape, band_model, correlated,
-                          label="total"):
+                          label="total", voronoi=None, pixel_error=None):
     """Integrated error: hypot(s_T, sqrt(f_p^2 + f_g^2) |F_T|) with correlated s_T.
 
     With the sky background term (0.18) ``s_T^2 = f^2 s_rho^2 + (N delta0)^2``:
-    the per-bin sigma_b is replaced by the zero-level term of the N summed bins.
+    the per-bin sigma_b is replaced by the zero-level term of the N summed bins
+    (Voronoi bins: :func:`_total_zero_level`).
+    ``voronoi`` (:class:`_VoronoiRows`) gives the 2-D geometry of Voronoi bins and
+    ``pixel_error`` the errors of their pixels.
     """
     fraction_sq = _systematic_fraction_sq(band_model)
-    stat = _recover_propagated_error(flux, error, band_model)
+    n_pixels = None if voronoi is None else voronoi.n_pixels
+    stat = _recover_propagated_error(flux, error, band_model, n_pixels)
     rho = _band_rho(band_model)
     white_variance = float(np.nansum(stat ** 2))
     stat_total = float(np.sqrt(white_variance))
     if correlated and not _is_white(rho):
-        ny, nx = (int(value) for value in shape)
-        valid = np.isfinite(stat)
-        sigma = np.full(ny * nx, np.nan, dtype=np.float64)
-        sigma[pixel_index[valid]] = stat[valid]
-        variance = region_variance(sigma.reshape(ny, nx), None, rho, clip=False)
+        if voronoi is not None:
+            variance = voronoi.total_variance(stat, band_model, rho, pixel_error)
+        else:
+            ny, nx = (int(value) for value in shape)
+            valid = np.isfinite(stat)
+            sigma = np.full(ny * nx, np.nan, dtype=np.float64)
+            sigma[pixel_index[valid]] = stat[valid]
+            variance = region_variance(sigma.reshape(ny, nx), None, rho, clip=False)
         if np.isfinite(variance) and (variance > 0 or white_variance == 0):
             stat_total = float(np.sqrt(max(variance, 0.0)))
         else:
@@ -699,23 +883,31 @@ def _modelled_total_error(flux, error, pixel_index, shape, band_model, correlate
                 context=label,
                 dedupe_key=("total-nonpositive-variance", label),
             )
-    stat_total = _total_background_term(stat_total, stat, band_model)
+    stat_total = _total_background_term(stat_total, stat, band_model, n_pixels)
     flux_total = float(np.nansum(flux))
     sys_total = float(np.sqrt(fraction_sq)) * abs(flux_total)
     return stat_total if sys_total == 0 else float(np.hypot(stat_total, sys_total))
 
 
-def _total_zero_level(stat, band_model):
-    """(N delta0) of a Total row: N summed bins with a finite error (0 without the term)."""
-    delta0 = band_model.get("delta0")
-    if not delta0:
-        return 0.0
-    return float(np.count_nonzero(np.isfinite(stat))) * float(delta0)
+def _total_zero_level(stat, band_model, n_pixels=None):
+    """(N delta0) of a Total row: N summed bins with a finite error (0 without the term).
+
+    For Voronoi bins N counts the pixels of the bins (``n_pixels`` per row), and the
+    independent part of the sky error adds ``c1 N`` in quadrature.
+    """
+    valid = np.isfinite(stat)
+    if n_pixels is None:
+        return float(np.count_nonzero(valid)) * float(band_model.get("delta0") or 0.0)
+    count = float(np.sum(n_pixels[valid]))
+    return math.sqrt(
+        float(band_model.get("sky_pixel_variance") or 0.0) * count
+        + (float(band_model.get("sky_zero_level") or 0.0) * count) ** 2
+    )
 
 
-def _total_background_term(stat_total, stat, band_model):
+def _total_background_term(stat_total, stat, band_model, n_pixels=None):
     factor = float(band_model.get("err_chi_factor") or 1.0)
-    zero_level = _total_zero_level(stat, band_model)
+    zero_level = _total_zero_level(stat, band_model, n_pixels)
     if factor == 1.0 and zero_level == 0.0:
         return stat_total
     return float(np.hypot(factor * stat_total, zero_level))
@@ -733,8 +925,8 @@ def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
     are decomposed the same way.
 
     When a band has the sky background term (0.18), a ``background`` column is
-    added: ``sigma_b`` for bin rows and ``N delta0`` for Total rows, with ``stat``
-    the remaining statistical part (``error^2 = stat^2 + background^2 +
+    added: ``sigma_b`` for bin rows and ``N delta0`` for Total rows (Voronoi bins:
+    ``sqrt(c1 N + c2 N^2)`` for N pixels), with ``stat`` the remaining statistical part (``error^2 = stat^2 + background^2 +
     sys_plane^2 + sys_group^2``).
     """
     model = error_model if error_model is not None else catalog_error_model(source)
@@ -765,6 +957,11 @@ def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
             continue
         identifiers = frame.loc[mask, "id"].astype(str).to_numpy()
         is_total = np.array([bool(_TOTAL_ID_PATTERN.fullmatch(name)) for name in identifiers])
+        n_pixels = None
+        if galaxy_model.get("bin_mode") == "voronoi":
+            n_pixels = _voronoi_rows(
+                galaxy_model, _pixel_indices(identifiers[~is_total], galaxy_model["shape"])
+            ).n_pixels
         for flux_column, band_model in galaxy_model.get("bands", {}).items():
             error_column = band_model.get("error_column")
             if flux_column not in frame.columns or error_column not in frame.columns:
@@ -775,14 +972,14 @@ def error_components(source, *, error_model=None, invalid_values=(99.0, -99.0)):
             flux[invalid] = np.nan
             error[invalid] = np.nan
             stat = _recover_statistical_error(flux, error, _systematic_fraction_sq(band_model))
-            sigma_b = float(band_model.get("sigma_b") or 0.0)
-            delta0 = float(band_model.get("delta0") or 0.0)
             background = np.zeros_like(stat)
-            if sigma_b or delta0:
+            keys = ("sigma_b", "delta0") if n_pixels is None else (
+                "sky_pixel_variance", "sky_coherent", "sky_zero_level"
+            )
+            if any(band_model.get(key) for key in keys):
                 with_background = True
-                n_bins = int(np.count_nonzero(np.isfinite(error) & ~is_total))
-                background[~is_total] = sigma_b
-                background[is_total] = n_bins * delta0
+                background[~is_total] = np.sqrt(_background_variance(band_model, n_pixels))
+                background[is_total] = _total_zero_level(error[~is_total], band_model, n_pixels)
                 background[invalid] = np.nan
                 stat = np.sqrt(np.maximum(stat ** 2 - background ** 2, 0.0))
             pieces.append(pd.DataFrame({
@@ -860,6 +1057,15 @@ def _error_model_hdus(error_model, galaxies, filter_columns, completeness=None):
                 "ext_ebv": _nan_if_none(band_model.get("ext_ebv")),
                 "ext_map": str(band_model.get("ext_map") or ""),
                 "ext_amag": _nan_if_none(band_model.get("ext_amag")),
+                # Catalogue S/N cut (NaN: none; Spec7DT 0.19).
+                "min_snr": _nan_if_none(band_model.get("min_snr")),
+                # Sum of all valid Voronoi bins and their sky term per pixel (only for
+                # Voronoi-binned galaxies).
+                **({
+                    "voronoi_total_stat": _nan_if_none(band_model.get("voronoi_total_stat")),
+                    "voronoi_n_valid": int(band_model.get("voronoi_n_valid") or 0),
+                    **{key: _nan_if_none(band_model.get(key)) for key in _VORONOI_SKY_KEYS},
+                } if galaxy_model.get("bin_mode") == "voronoi" else {}),
                 # Total-row completeness (0 / NaN / False / "" when the band has no own
                 # invalid rows or no Total was made; Spec7DT 0.18.1).
                 **_completeness_columns(galaxy_completeness.get(flux_column)),
@@ -873,6 +1079,10 @@ def _error_model_hdus(error_model, galaxies, filter_columns, completeness=None):
         hdu.header["EMVER"] = (int(error_model.get("version", ERROR_MODEL_VERSION)), "Error-model version")
         hdu.header["EMNY"] = (int(galaxy_model["shape"][0]), "Catalogue image rows")
         hdu.header["EMNX"] = (int(galaxy_model["shape"][1]), "Catalogue image columns")
+        if galaxy_model.get("bin_mode") == "voronoi":
+            hdu.header["EMBINMOD"] = ("VORONOI", "Rows are Voronoi bins of the BINMAP HDU")
+            hdu.header["EMNY2D"] = (int(galaxy_model["shape_2d"][0]), "Bin map rows")
+            hdu.header["EMNX2D"] = (int(galaxy_model["shape_2d"][1]), "Bin map columns")
         hdu.header["EMSYSERR"] = (
             bool(error_model.get("systematic_errors", True)), "Systematic terms in _err"
         )
@@ -930,9 +1140,12 @@ def read_catalog_error_model(path):
 
     Returns ``None`` for catalogues written without an error model (Spec7DT <= 0.16).
     """
+    from ..division.voronoi import voronoi_results_from_hdul
+
     galaxies = {}
     flags = {"version": ERROR_MODEL_VERSION, "systematic_errors": True, "correlated_totals": True}
     with fits.open(path, memmap=False) as hdul:
+        voronoi = voronoi_results_from_hdul(hdul)
         for hdu in hdul[1:]:
             if not str(hdu.name).upper().endswith(ERROR_MODEL_EXTNAME_SUFFIX):
                 continue
@@ -963,9 +1176,21 @@ def read_catalog_error_model(path):
                     **_product_noise_from_row(row, table.colnames),
                     **_background_term_from_row(row, table.colnames),
                     **_extinction_from_row(row, table.colnames),
+                    **_min_snr_from_row(row, table.colnames),
+                    **_voronoi_total_from_row(row, table.colnames),
                 }
-            galaxies[str(hdu.header["EMGAL"])] = {
+            galaxy = str(hdu.header["EMGAL"])
+            galaxy_voronoi = None
+            if str(hdu.header.get("EMBINMOD", "")).strip().upper() == "VORONOI":
+                if galaxy not in voronoi:
+                    raise ValueError(
+                        f"{path}: the error model of '{galaxy}' is for Voronoi bins, but the "
+                        "file has no bin map (VORBIN and BINMAP HDUs)."
+                    )
+                galaxy_voronoi = voronoi[galaxy]
+            galaxies[galaxy] = {
                 "shape": [int(hdu.header["EMNY"]), int(hdu.header["EMNX"])],
+                **_voronoi_galaxy_model(galaxy_voronoi),
                 "bands": bands,
             }
     if not galaxies:
@@ -1015,6 +1240,24 @@ def _extinction_from_row(row, colnames):
         "ext_ebv": _finite_float(row["ext_ebv"]),
         "ext_map": str(row["ext_map"]).strip() or None,
         "ext_amag": _finite_float(row["ext_amag"]),
+    }
+
+
+def _min_snr_from_row(row, colnames):
+    """Catalogue S/N cut of an ERRMODEL row (column absent before 0.19)."""
+    if "min_snr" not in colnames:
+        return {}
+    return {"min_snr": _finite_float(row["min_snr"])}
+
+
+def _voronoi_total_from_row(row, colnames):
+    """Voronoi total of an ERRMODEL row (columns only for Voronoi-binned galaxies)."""
+    if "voronoi_total_stat" not in colnames:
+        return {}
+    return {
+        "voronoi_total_stat": _finite_float(row["voronoi_total_stat"]),
+        "voronoi_n_valid": int(row["voronoi_n_valid"]),
+        **{key: _finite_float(row[key]) for key in _VORONOI_SKY_KEYS},
     }
 
 
@@ -1162,14 +1405,16 @@ def add_total_flux_rows(
             values[invalid] = np.nan
             return values
 
-        needs_index = correlated and any(
+        is_voronoi = bool(modelled) and galaxy_model.get("bin_mode") == "voronoi"
+        needs_index = is_voronoi or (correlated and any(
             not _is_white(_band_rho(band_model)) for _, band_model in modelled.values()
-        )
+        ))
         pixel_index = (
             _pixel_indices(result.loc[galaxy_mask, "id"], galaxy_model["shape"])
             if needs_index
             else None
         )
+        voronoi = _voronoi_rows(galaxy_model, pixel_index) if is_voronoi else None
         for column in numeric_columns:
             values = cleaned(column)
             if column in modelled:
@@ -1182,6 +1427,8 @@ def add_total_flux_rows(
                     band_model,
                     correlated,
                     label=f"{galaxy}/{column}",
+                    voronoi=voronoi,
+                    pixel_error=getattr(model, "pixel_errors", {}).get((galaxy, flux_column)),
                 )
             elif column in legacy_errors:
                 total_row[column] = float(np.sqrt(np.nansum(values ** 2)))
@@ -1462,11 +1709,14 @@ def concat_catalogs(catalogs, **concat_kwargs) -> pd.DataFrame:
                     f"Galaxy {galaxy!r} appears in several catalogues with different error models."
                 )
             galaxies[galaxy] = galaxy_model
-    result.attrs[ERROR_MODEL_KEY] = ErrorModelMetadata(
+    merged = ErrorModelMetadata(
         version=max(int(model.get("version", ERROR_MODEL_VERSION)) for model in present),
         galaxies=galaxies,
         **flags,
     )
+    for model in present:
+        merged.pixel_errors = {**merged.pixel_errors, **getattr(model, "pixel_errors", {})}
+    result.attrs[ERROR_MODEL_KEY] = merged
     return result
 
 
@@ -1770,10 +2020,14 @@ def write_white_image(
     ``bands`` is an optional iterable of ``(observatory, band)`` pairs. Error
     arrays are interpreted as per-pixel standard deviations. The input image
     set is never modified.
+
+    A Voronoi-binned galaxy gives the mean flux per pixel of each bin on the 2-D
+    grid of the bin map, which is added as the ``BINMAP`` extension.
     """
     selected = _selected_white_bands(image_set, galaxy, bands)
     if not selected:
         raise ValueError(f"No bands are available for {galaxy}.")
+    voronoi = _voronoi_binning(image_set, galaxy)
 
     entries = []
     for observatory, band in selected:
@@ -1792,12 +2046,22 @@ def write_white_image(
                 f"White-image science/error shapes are invalid for {context}: "
                 f"science={data.shape}, error={error.shape}."
             )
+        if voronoi is not None:
+            if data.shape != (1, voronoi.n_bins):
+                raise ValueError(
+                    f"White-image shape of {context} is {data.shape}; expected "
+                    f"(1, {voronoi.n_bins}) for its Voronoi bins."
+                )
+            valid = np.isfinite(error) & (error > 0) & (error < INVALID_ERROR_FILL)
+            data = voronoi.paint_2d(data, per_pixel=True)
+            error = voronoi.paint_2d(np.where(valid, error, np.nan), per_pixel=True)
         entries.append((observatory, band, data, error, header, context))
 
     reference_shape = entries[0][2].shape
-    reference_header = entries[0][4]
+    reference_header = entries[0][4] if voronoi is None else voronoi.wcs_header
     reference_wcs = _white_image_wcs(reference_header, reference_shape, entries[0][5])
-    for _, _, data, _, header, context in entries[1:]:
+    # Voronoi bins share the grid of their bin map.
+    for _, _, data, _, header, context in entries[1:] if voronoi is None else []:
         if data.shape != reference_shape:
             raise ValueError(
                 f"White-image bands must share one final shape: reference={reference_shape}, "
@@ -1846,6 +2110,9 @@ def write_white_image(
     output_header["NBANDS"] = len(entries)
     output_header["REFBAND"] = f"{entries[0][0]}/{entries[0][1]}"
     output_header["BUNIT"] = common_unit
+    if voronoi is not None:
+        output_header["BINMODE"] = ("VORONOI", "Mean flux per pixel of each Voronoi bin")
+        output_header["NBINS"] = (int(voronoi.n_bins), "Number of Voronoi bins")
     output_header["NVALID"] = int(np.sum(covered))
     output_header["COVFRAC"] = float(np.mean(covered))
     finite_white = white[covered]
@@ -1856,6 +2123,13 @@ def write_white_image(
 
     inverse_header = output_header.copy()
     inverse_header["BUNIT"] = f"({common_unit})^-2"
+    if voronoi is not None:
+        inverse_header["BINCORR"] = (True, "Pixels of a Voronoi bin share one error")
+        inverse_header.add_comment(
+            "Pixels of one Voronoi bin are one measurement (see BINMAP): they all have the "
+            "inverse variance of the mean flux per pixel of the bin. Do not sum them as "
+            "independent pixels."
+        )
     count_header = output_header.copy()
     count_header["BUNIT"] = "count"
     band_table = Table(
@@ -1870,6 +2144,11 @@ def write_white_image(
     if output_path.suffix.lower() not in {".fits", ".fit", ".fts"}:
         output_path = output_path.with_suffix(".fits")
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    extra_hdus = []
+    if voronoi is not None:
+        bin_map_hdu = voronoi.to_hdus(_safe_output_component)[1]
+        bin_map_hdu.name = "BINMAP"
+        extra_hdus.append(bin_map_hdu)
     fits.HDUList([
         fits.PrimaryHDU(np.asarray(white, dtype=np.float32), header=output_header),
         fits.ImageHDU(
@@ -1879,6 +2158,7 @@ def write_white_image(
         ),
         fits.ImageHDU(contributor_count, header=count_header, name="NCONTRIB"),
         bands_hdu,
+        *extra_hdus,
     ]).writeto(output_path, overwrite=overwrite)
     return output_path
 
@@ -1928,6 +2208,7 @@ def _build_drilling_metadata(
                 f"{galaxy}/{reference_observatory}/{reference_band}."
             )
         reference_header = image_set.header[galaxy][reference_observatory][reference_band]
+        voronoi = _voronoi_binning(image_set, galaxy)
         flux_unit = (
             str(catalog_flux_unit)
             if catalog_flux_unit is not None
@@ -1970,11 +2251,18 @@ def _build_drilling_metadata(
         metadata_by_galaxy[str(galaxy)] = {
             "schema_version": _DRILL_METADATA_SCHEMA_VERSION,
             "galaxy": str(galaxy),
-            "shape": [int(reference_data.shape[0]), int(reference_data.shape[1])],
-            "flatten_order": "C",
+            "shape": (
+                [int(reference_data.shape[0]), int(reference_data.shape[1])]
+                if voronoi is None
+                else list(voronoi.shape_2d)
+            ),
+            # Rows are pixels in C order, or Voronoi bins of the bin map.
+            "flatten_order": "C" if voronoi is None else "VORONOI",
             "reference_observatory": str(reference_observatory),
             "reference_band": str(reference_band),
-            "reference_header": _drilling_header_string(reference_header),
+            "reference_header": _drilling_header_string(
+                reference_header if voronoi is None else voronoi.wcs_header
+            ),
             "flux_unit": flux_unit,
             "catalog_type": str(getattr(catalog_frame, "catalog_type", "")),
             "invalid_values": [float(value) for value in invalid_values],
@@ -2055,6 +2343,8 @@ def write_image_set_catalog(
     drilling sidecars carry it under ``error_model``. With SPHEREx cube planes it
     also gets one ``<GAL>_LAMEFF`` table per galaxy, the effective wavelength of
     each row (see :func:`~Spec7DT.utils.effective_wavelength.read_catalog_effective_wavelength`).
+    Voronoi-binned galaxies also get a ``<GAL>_VORBIN`` table and a ``<GAL>_BINMAP`` image
+    (see :func:`~Spec7DT.division.voronoi.read_catalog_voronoi`).
     With ``include_total`` the Total rows follow the completeness rule of
     :func:`add_total_flux_rows` (``incomplete_total_sigma``).
     """
@@ -2127,6 +2417,10 @@ def write_image_set_catalog(
                 hdu.header["NPART"] = len(chunks)
                 hdus.append(hdu)
 
+        for galaxy in galaxy_catalogs:
+            voronoi = _voronoi_binning(image_set, galaxy)
+            if voronoi is not None:
+                hdus.extend(voronoi.to_hdus(_safe_output_component))
         if drilling_metadata is not None:
             hdus.extend(_drilling_metadata_hdus(drilling_metadata))
         if error_model:
@@ -2181,6 +2475,10 @@ def write_image_set_catalog(
         )
         if drilling_metadata is not None:
             sidecar_metadata = dict(drilling_metadata[galaxy])
+            voronoi = _voronoi_binning(image_set, galaxy)
+            if voronoi is not None:
+                sidecar_metadata["voronoi_bin_map"] = voronoi.bin_map.tolist()
+                sidecar_metadata["voronoi_n_pixels"] = voronoi.n_pixels.tolist()
             galaxy_error_model = _galaxy_error_model(error_model, galaxy)
             if galaxy_error_model is not None:
                 sidecar_metadata["error_model"] = galaxy_error_model

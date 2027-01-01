@@ -19,6 +19,7 @@ from astropy.table import Table
 CHECKPOINT_SCHEMA_VERSION = 3
 # Extra image HDU of a band's science FITS holding its pixel noise correlation.
 NOISE_CORRELATION_EXTNAME = "NOISECOR"
+VORONOI_PIXEL_ERROR_EXTNAME = "VBPIXERR"
 
 
 def _package_version():
@@ -208,6 +209,22 @@ def _read_noise_correlation(path, *, return_header=False):
         if return_header:
             return correlation, hdu.header.copy()
         return correlation
+
+
+def _restore_voronoi(image_set, galaxy, path):
+    """Put the Voronoi bins and pixel errors of a checkpoint artifact on ``image_set``."""
+    from ..division.voronoi import voronoi_results_from_hdul
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Voronoi checkpoint artifact is missing: {path}")
+    with fits.open(path, memmap=False) as hdul:
+        image_set.set_voronoi_binning(galaxy, voronoi_results_from_hdul(hdul)[str(galaxy)])
+        for hdu in hdul[1:]:
+            if str(hdu.name).upper() == VORONOI_PIXEL_ERROR_EXTNAME:
+                image_set.set_voronoi_pixel_error(
+                    galaxy, str(hdu.header["VBOBS"]), str(hdu.header["VBBAND"]),
+                    np.array(hdu.data, dtype=np.float32),
+                )
 
 
 def _checkpoint_spherex_psf_builds(image_set, root, settings):
@@ -510,6 +527,10 @@ class CheckpointManager:
                     dedupe_key=("checkpoint-noisecor-missing", galaxy),
                 )
 
+            voronoi_artifact = state.get("voronoi_artifact")
+            if voronoi_artifact:
+                _restore_voronoi(image_set, galaxy, roots[galaxy] / voronoi_artifact)
+
             safe_artifacts = state.get("safe_psf_artifacts", {})
             image_set._safe_psf_failures.update(state.get("safe_psf_failures", {}))
             if safe_artifacts:
@@ -789,6 +810,34 @@ class CheckpointManager:
                 }
         return records
 
+    def _write_voronoi_artifact(self, galaxy):
+        """Voronoi bins and the pixel errors under them; ``None`` for other galaxies."""
+        has_binning = getattr(self.image_set, "has_voronoi_binning", None)
+        if not callable(has_binning) or not has_binning(galaxy):
+            return None
+        hdus = [
+            fits.PrimaryHDU(),
+            *self.image_set.get_voronoi_binning(galaxy).to_hdus(_safe_component),
+        ]
+        for observatory, bands in self.image_set.data[galaxy].items():
+            for band in bands:
+                error = self.image_set.get_voronoi_pixel_error(galaxy, observatory, band)
+                if error is None:
+                    continue
+                hdu = fits.ImageHDU(
+                    np.asarray(error, dtype=np.float32), name=VORONOI_PIXEL_ERROR_EXTNAME
+                )
+                hdu.header["VBOBS"] = str(observatory)
+                hdu.header["VBBAND"] = str(band)
+                hdus.append(hdu)
+        relative = Path("artifacts") / "voronoi" / f"{_safe_component(galaxy)}_vorbin.fits"
+        path = self.roots[galaxy] / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.stem}.{uuid4().hex}.tmp.fits")
+        fits.HDUList(hdus).writeto(temporary)
+        temporary.replace(path)
+        return str(relative)
+
     def _state_for_galaxy(self, galaxy):
         return {
             "psf": _copy_tree(self.image_set.psf.get(galaxy, {})),
@@ -801,6 +850,7 @@ class CheckpointManager:
                 if str(key).startswith(f"{galaxy}/")
             },
             "safe_psf_artifacts": self._write_safe_psf_artifacts(galaxy),
+            "voronoi_artifact": self._write_voronoi_artifact(galaxy),
         }
 
     @staticmethod

@@ -78,6 +78,8 @@ class GalaxyImageSet:
         self._product_metadata = {}
         self._noise_correlation = {}
         self._wavelength_maps = {}
+        self._voronoi_binning = {}
+        self._voronoi_pixel_errors = {}
         self._cutout_shape = {}
         self._obs = {}
         self._files = {}
@@ -631,7 +633,11 @@ class GalaxyImageSet:
 
         for index, hdu in enumerate(hdul):
             # A noise-correlation HDU (PHANGS-7DT / Spec7DT checkpoints) is never an image.
-            if str(hdu.header.get("EXTNAME", "")).strip().upper() == "NOISECOR":
+            extname = str(hdu.header.get("EXTNAME", "")).strip().upper()
+            if extname == "NOISECOR":
+                continue
+            # Nor is the Voronoi bin map of a catalogue or white image.
+            if extname == "BINMAP" or extname.endswith("_BINMAP"):
                 continue
             data = getattr(hdu, "data", None)
             shape = getattr(data, "shape", None)
@@ -814,6 +820,12 @@ class GalaxyImageSet:
                     collisions[key] = (existing_path, new_path)
         if collisions:
             raise DuplicateImageError(collisions)
+        for galaxy_name, binning in other._voronoi_tree().items():
+            existing = self._voronoi_tree().get(galaxy_name)
+            if existing is not None and not np.array_equal(existing.bin_map, binning.bin_map):
+                raise ValueError(
+                    f"Galaxy '{galaxy_name}' has different Voronoi bins in the two image sets."
+                )
         
         # Merge data
         for galaxy_name, observatories in other._data.items():
@@ -882,6 +894,7 @@ class GalaxyImageSet:
             "_product_metadata",
             "_noise_correlation",
             "_wavelength_maps",
+            "_voronoi_pixel_errors",
         ):
             destination = getattr(self, attribute, None)
             if destination is None:
@@ -890,6 +903,7 @@ class GalaxyImageSet:
             for galaxy_name, observatories in getattr(other, attribute, {}).items():
                 for observatory, bands in observatories.items():
                     destination.setdefault(galaxy_name, {}).setdefault(observatory, {}).update(bands)
+        self._voronoi_tree().update(other._voronoi_tree())
         if not hasattr(self, "_safe_psf_failures"):
             self._safe_psf_failures = {}
         self._safe_psf_failures.update(getattr(other, "_safe_psf_failures", {}))
@@ -1024,6 +1038,47 @@ class GalaxyImageSet:
             bands.pop(band, None)
         else:
             bands[band] = maps
+        self._invalidate_last_catalog()
+
+    def _voronoi_tree(self):
+        """Voronoi bins per galaxy (0.19), also for legacy unpickled instances."""
+        if not hasattr(self, "_voronoi_binning"):
+            self._voronoi_binning = {}
+        return self._voronoi_binning
+
+    def has_voronoi_binning(self, galaxy_name):
+        """Whether the galaxy's images are ``(1, n_bins)`` Voronoi bin values."""
+        return galaxy_name in self._voronoi_tree()
+
+    def get_voronoi_binning(self, galaxy_name):
+        """The galaxy's :class:`~Spec7DT.division.VoronoiBinResult`, or ``None``."""
+        return self._voronoi_tree().get(galaxy_name)
+
+    def set_voronoi_binning(self, galaxy_name, result):
+        """Store (or with ``None`` remove) the Voronoi bins of a galaxy."""
+        if not galaxy_name:
+            raise KeyError("Specify a galaxy.")
+        if result is None:
+            self._voronoi_tree().pop(galaxy_name, None)
+            getattr(self, "_voronoi_pixel_errors", {}).pop(galaxy_name, None)
+        else:
+            self._voronoi_tree()[galaxy_name] = result
+        self._invalidate_last_catalog()
+
+    def get_voronoi_pixel_error(self, galaxy_name, observatory, band):
+        """Statistical error map before the Voronoi binning (NaN outside bins), or ``None``."""
+        tree = getattr(self, "_voronoi_pixel_errors", {})
+        return tree.get(galaxy_name, {}).get(observatory, {}).get(band)
+
+    def set_voronoi_pixel_error(self, galaxy_name, observatory, band, error):
+        """Keep the 2-D error map of a band, for correlated errors of sums of bins."""
+        if not all([galaxy_name, observatory, band]):
+            raise KeyError("Specify galaxy, observatory, and band.")
+        if not hasattr(self, "_voronoi_pixel_errors"):
+            self._voronoi_pixel_errors = {}
+        self._voronoi_pixel_errors.setdefault(galaxy_name, {}).setdefault(observatory, {})[
+            band
+        ] = np.asarray(error, dtype=np.float32)
         self._invalidate_last_catalog()
 
     @property

@@ -2,6 +2,7 @@ import numpy as np
 from astropy.wcs import WCS
 
 from ..utils.reporting import emit_alert
+from ..utils.unit import INVALID_ERROR_FILL
 from ..utils.utility import useful_functions
 from ..core import AnalysisProduct
 
@@ -57,16 +58,32 @@ class CutRegion:
             return None
 
     @classmethod
-    def cutout_region(cls, image_data, error_data, galaxy_name, observatory, band, image_set):
+    def cutout_region(cls, image_data, error_data, galaxy_name, observatory, band, image_set,
+                      mask_method="exact"):
+        """Set everything outside the galaxy's common aperture to zero.
+
+        ``mask_method='exact'`` scales flux and error of the pixels on the edge by their
+        covered fraction; ``'center'`` keeps whole pixels (Voronoi binning).
+        """
         cuts = useful_functions.extract_values_recursive(image_set.cutout_shape, galaxy_name)
         box_size = np.median(np.array(cuts), axis=0)
         
-        cut_img, cut_error = cls.get_cutout_image(image_data, error_data, box_size, 'ellipse')
+        cut_img, cut_error = cls.get_cutout_image(image_data, error_data, box_size, 'ellipse',
+                                                  mask_method=mask_method)
         image_set.update_data(cut_img, galaxy_name, observatory, band)
         image_set.update_error(cut_error, galaxy_name, observatory, band)
     
 
-    def get_cutout_image(img, error, size, _shape: str='box'):
+    @staticmethod
+    def _apply_weights(img, error, weights):
+        """Scaled image and error; a partly covered invalid pixel stays invalid."""
+        cut_error = error * weights.astype(error.dtype)
+        with np.errstate(invalid="ignore"):
+            invalid = (error >= INVALID_ERROR_FILL) & (weights > 0)
+        cut_error[invalid] = error[invalid]
+        return img * weights.astype(img.dtype), cut_error
+
+    def get_cutout_image(img, error, size, _shape: str='box', mask_method='exact'):
         """
         Mask out everything except a central region of shape 'box', 'circle', or 'ellipse'.
 
@@ -81,35 +98,39 @@ class CutRegion:
                 * tuple (width, height) in pixels for major/minor axes.
         _shape : {'box','circle','ellipse'}
             Shape of the kept region.
+        mask_method : {'exact','center'}
+            Weight of edge pixels: the covered fraction, or 1 when the centre is inside.
 
         Returns
         -------
         cutout : 2D ndarray
             Same shape as `img`, with pixels **outside** the requested region set to zero.
         """
+        if mask_method not in {'exact', 'center'}:
+            raise ValueError("mask_method must be 'exact' or 'center'")
         x0, y0, a, b, theta = size
         
 
         if _shape == 'box':
             from photutils.aperture import RectangularAperture
             mask = RectangularAperture((x0, y0), w=a, h=b, theta=theta)
-            mask_im = mask.to_mask().to_image(shape=img.shape)
+            mask_im = mask.to_mask(method=mask_method).to_image(shape=img.shape)
             
-            return img * mask_im.astype(img.dtype), error * mask_im.astype(error.dtype)
+            return CutRegion._apply_weights(img, error, mask_im)
 
         elif _shape == 'circle':
             from photutils.aperture import CircularAperture
             mask = CircularAperture((x0, y0), r=a)
-            mask_im = mask.to_mask().to_image(shape=img.shape)
+            mask_im = mask.to_mask(method=mask_method).to_image(shape=img.shape)
             
-            return img * mask_im.astype(img.dtype), error * mask_im.astype(error.dtype)
+            return CutRegion._apply_weights(img, error, mask_im)
 
         elif _shape == 'ellipse':
             from photutils.aperture import EllipticalAperture
             mask = EllipticalAperture((x0, y0), a=a, b=b, theta=theta)
-            mask_im = mask.to_mask().to_image(shape=img.shape)
+            mask_im = mask.to_mask(method=mask_method).to_image(shape=img.shape)
             
-            return img * mask_im.astype(img.dtype), error * mask_im.astype(error.dtype)
+            return CutRegion._apply_weights(img, error, mask_im)
 
         else:
             raise ValueError(f"Unknown shape '{_shape}'. Choose 'box', 'circle', or 'ellipse'.")

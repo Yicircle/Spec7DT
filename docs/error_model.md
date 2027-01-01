@@ -25,9 +25,14 @@ For band *b* of a galaxy, after every image step:
 err = sqrt(s² + (f_p² + f_g²) F²)
 ```
 
-The S/N mask (a pixel is set to NaN when `s > 0.5 F`) uses the statistical
-error `s` only, so a systematic floor never removes bright pixels. The flux cut
-(more than half the bands must have `F > 0`) is unchanged.
+The S/N mask (by default a pixel or bin is set to NaN when `s > 0.5 F`, i.e.
+`min_snr = 2.0`) uses the statistical error `s` only, so a systematic floor
+never removes bright pixels. `ErrorModelConfig(min_snr=...)` accepts a scalar,
+`None`/`False` (disabling the cut so low-S/N positive and noise-fluctuated
+negative linear fluxes are kept), or a per-observatory / per-band mapping such
+as `{"default": 2.0, "GALEX": None}`. The resolved threshold is stored per band
+as `min_snr` (`NaN` in `<GAL>_ERRMODEL` when disabled). The flux cut (more than
+half the bands must have `F > 0` on regular grids) is unchanged.
 
 **Integrated (total) rows** (`add_total_flux_rows`, used by
 `prepare_galaxy_catalogs`, `write_catalog(include_total=True)` and
@@ -389,9 +394,13 @@ value is usually larger than the local one (local/header = 0.25–0.92 with a
 source mask on the producer's bands). Without either value no sigma_b is added,
 with an alert, but `max(ERR_CHI, 1)` still applies.
 
-Cards: `SIGBGRID`, `SIGBSRC` (`local`/`header`), `DELTA0`, `ERRCHIF`. The
-catalogue error model stores `sigma_b`, `sigma_b_source`, `delta0` and
-`err_chi_factor` per band (also as `<GAL>_ERRMODEL` columns), and
+Cards: `SIGBGRID`, `SIGBSRC` (`local`/`header`), `DELTA0`, `ERRCHIF` (plus
+`SIGBUC`, `SIGBCOH`, `SIGBCSRC`, and `DELTA0C` on unbinned sky grids used by
+adaptive Voronoi binning, decomposing excess sky variance across `1, 2, 4, 8`
+pixel blocks into `c1 * N_k + c2 * N_k^2` so uncorrelated 1-pixel scatter is
+not scaled coherently as `N_k^2`). The catalogue error model stores `sigma_b`,
+`sigma_b_source`, `delta0`, `err_chi_factor` (and the multi-scale Voronoi sky
+components when present) per band (also as `<GAL>_ERRMODEL` columns), and
 `error_components` gains a `background` column.
 
 ## Do not count the systematic error twice
