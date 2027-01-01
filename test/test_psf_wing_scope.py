@@ -94,8 +94,9 @@ def _core_plus_wing_psf(
 
 
 class WingScopeAlignmentTests(unittest.TestCase):
-    def test_version_is_0_19_1(self):
-        self.assertEqual(Spec7DT.version, "0.19.1")
+    def test_version_at_least_0_19_1(self):
+        parts = tuple(int(part) for part in Spec7DT.version.split(".")[:3])
+        self.assertGreaterEqual(parts, (0, 19, 2))
 
     def test_wing_scope_policy_validation(self):
         with self.assertRaises(ValueError):

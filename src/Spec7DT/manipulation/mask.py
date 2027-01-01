@@ -20,7 +20,7 @@ from photutils.detection import DAOStarFinder
 from astropy.stats import sigma_clipped_stats
 from photutils.psf import PSFPhotometry, MoffatPSF
 from photutils.aperture import CircularAperture, aperture_photometry
-from scipy.ndimage import find_objects
+from scipy.ndimage import binary_dilation, find_objects
 from scipy.ndimage import label as label_regions
 
 from ..noise.calibration import normalize_band, normalize_observatory
@@ -207,6 +207,7 @@ class Masking:
     _QSO_COLUMNS = ("QSO", "qso", "in_qso_candidates")
     _GAL_COLUMNS = ("Gal", "gal", "in_galaxy_candidates")
     _RUWE_COLUMNS = ("RUWE", "ruwe")
+    _BP_RP_COLUMNS = ("BP-RP", "bp_rp")
     _SOURCE_ID_COLUMNS = ("source_id", "SOURCE_ID", "Source")
     _REF_EPOCH_COLUMNS = ("ref_epoch", "REF_EPOCH", "Epoch")
 
@@ -1187,6 +1188,8 @@ class Masking:
                 else self._galaxy_position(galaxy, header, image.shape, metadata_resolver)
             ),
             galaxy=galaxy,
+            observatory=observatory,
+            band=band,
         )
         if gaia_source_mask is not None:
             masks.append(gaia_source_mask)
@@ -1349,7 +1352,7 @@ class Masking:
 
     def gaia_source_mask(self, image, header, psf_fwhm, gaia_config, debug_sources=None,
                          reference_sources=None, error=None, psf_profile=None, position=None,
-                         galaxy=None):
+                         galaxy=None, observatory=None, band=None):
         """Mask of the Gaia foreground stars of one image.
 
         ``error`` (statistical error map) and ``psf_profile`` (``P(r)``, r in pixels) are
@@ -1473,7 +1476,7 @@ class Masking:
                 image, header, psf_fwhm, candidates, gaia_config, error=error,
                 psf_profile=psf_profile, debug_stats=debug_stats,
                 masked_sources=masked_sources, rejected_sources=rejected_sources,
-                position=position,
+                position=position, observatory=observatory, band=band,
             )
             self.report_gaia_debug(self, gaia_config, debug_stats)
             return combined_mask
@@ -1799,6 +1802,12 @@ class Masking:
             return []
 
         column_lookup = {str(column).lower(): column for column in dataframe.columns}
+        source_id_col = None
+        for candidate in self._SOURCE_ID_COLUMNS:
+            if candidate.lower() in column_lookup:
+                source_id_col = column_lookup[candidate.lower()]
+                break
+        source_id_series = dataframe[source_id_col] if source_id_col is not None else None
         sources = []
         for catalog_index, (_, row) in enumerate(dataframe.iterrows()):
             ra = self.row_value(self, row, column_lookup, self._RA_COLUMNS)
@@ -1808,10 +1817,18 @@ class Masking:
             if not np.isfinite(ra) or not np.isfinite(dec):
                 continue
 
+            raw_source_id = (
+                source_id_series.iloc[catalog_index]
+                if source_id_series is not None
+                else self.row_value(self, row, column_lookup, self._SOURCE_ID_COLUMNS)
+            )
+            if isinstance(raw_source_id, np.generic):
+                raw_source_id = raw_source_id.item()
+
             sources.append(
                 {
                     "catalog_index": catalog_index,
-                    "source_id": self.row_value(self, row, column_lookup, self._SOURCE_ID_COLUMNS),
+                    "source_id": raw_source_id,
                     "ref_epoch": self.to_float(
                         self,
                         self.row_value(self, row, column_lookup, self._REF_EPOCH_COLUMNS),
@@ -1819,6 +1836,7 @@ class Masking:
                     "ra": ra,
                     "dec": dec,
                     "gmag": self.to_float(self, self.row_value(self, row, column_lookup, self._GMAG_COLUMNS)),
+                    "bp_rp": self.to_float(self, self.row_value(self, row, column_lookup, self._BP_RP_COLUMNS)),
                     "plx": self.to_float(self, self.row_value(self, row, column_lookup, self._PLX_COLUMNS)),
                     "e_plx": self.to_float(self, self.row_value(self, row, column_lookup, self._E_PLX_COLUMNS)),
                     "pm": self.to_float(self, self.row_value(self, row, column_lookup, self._PM_COLUMNS)),
@@ -2488,25 +2506,11 @@ class Masking:
         )
         galaxy_mask = cls.galaxy_ellipse_mask(cls, shape, geometry) | protected
         representative = cls.representative_bands(
-            image_set, galaxy_name, bands, gaia_config, galaxy_mask
+            image_set, galaxy_name, bands, gaia_config, galaxy_mask, psf_fwhm=psf_fwhm
         )
 
         components = {}
         mask = np.zeros(shape, dtype=bool)
-        if gaia_config.get("segmentation_mask", True):
-            segmentation = cls._stack_segmentation_mask(
-                representative, galaxy_mask, geometry, protected, position, psf_fwhm, gaia_config
-            )
-            mask |= segmentation
-            components["segmentation"] = int(np.count_nonzero(segmentation))
-        if manual is not None:
-            manual_mask = cls.manual_mask(
-                cls, mask, header, psf_fwhm, manual, galaxy_name,
-                observatory=observatory, band=band,
-            )
-            mask |= manual_mask
-            components["manual"] = int(np.count_nonzero(manual_mask))
-
         stats = {"foreground_rejected": 0, "image_candidates": 0,
                  "below_contamination_skips": 0, "masked_sources": 0}
         candidates = cls._unified_gaia_candidates(
@@ -2524,6 +2528,21 @@ class Masking:
         )
         mask |= star_mask
         components["gaia"] = int(np.count_nonzero(star_mask))
+
+        if gaia_config.get("segmentation_mask", True):
+            segmentation = cls._stack_segmentation_mask(
+                representative, galaxy_mask, geometry, protected, position, psf_fwhm, gaia_config,
+                exclude_mask=star_mask,
+            )
+            mask |= segmentation
+            components["segmentation"] = int(np.count_nonzero(segmentation))
+        if manual is not None:
+            manual_mask = cls.manual_mask(
+                cls, mask, header, psf_fwhm, manual, galaxy_name,
+                observatory=observatory, band=band,
+            )
+            mask |= manual_mask
+            components["manual"] = int(np.count_nonzero(manual_mask))
         components["combined"] = int(np.count_nonzero(mask))
         entry["mask"] = mask
         entry["stars"] = stars
@@ -2713,7 +2732,8 @@ class Masking:
             return None
 
     @classmethod
-    def representative_bands(cls, image_set, galaxy_name, bands, gaia_config, galaxy_mask):
+    def representative_bands(cls, image_set, galaxy_name, bands, gaia_config, galaxy_mask,
+                             psf_fwhm=None):
         """Images the stars are measured on.
 
         Observatories with few bands give each band; the others give inverse-variance
@@ -2759,32 +2779,168 @@ class Masking:
                     ]
             for group in groups:
                 item = cls._representative_band(
-                    image_set, galaxy_name, observatory, group, gaia_config, galaxy_mask
+                    image_set, galaxy_name, observatory, group, gaia_config, galaxy_mask,
+                    psf_fwhm=psf_fwhm,
                 )
                 item["gaia"] = gaia
                 result.append(item)
         return result
 
+    @staticmethod
+    def _unit_scale_to_mjy(observatory, band, header):
+        """mJy per unit of ``image`` before or after unit conversion, or ``None``."""
+        if header is None or observatory is None or band is None:
+            return None
+        bunit = str(header.get("BUNIT", "")).strip()
+        if bunit == "mJy":
+            return 1.0
+        from ..utils.unit import conversion
+        from ..utils.utility import Observatories
+
+        canonical = Observatories.normalize_name(observatory)
+        if canonical == "SPHEREx" and bunit.lower() in {"mjy/sr", "mjy / sr"}:
+            try:
+                scale = useful_functions.get_pixel_scale(header)
+                value = float(1e9 * (scale / 206265.0) ** 2)
+                return value if math.isfinite(value) and value > 0 else None
+            except Exception:
+                return None
+        converter = conversion()
+        func = converter.obs_match.get(canonical)
+        if func is None or converter._unsupported_band(canonical, band):
+            return None
+        try:
+            value = float(np.asarray(func(1.0, header, band), dtype=float))
+        except Exception:
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    @staticmethod
+    def _max_star_flux_mjy(source, wavelength_angstrom, gaia_config):
+        """Conservative upper bound [mJy] on an unsaturated star's flux from Gaia ``Gmag``."""
+        if not source:
+            return None
+        gmag = source.get("gmag", np.nan)
+        if gmag is None or not np.isfinite(gmag):
+            return None
+        bright_limit = gaia_config.get("no_astrometry_gmag_max", 13.5)
+        if bright_limit is not None and float(gmag) <= float(bright_limit):
+            return None
+        g_val = float(gmag)
+        flux_g = 3631e3 * (10.0 ** (-0.4 * g_val))
+        bp_rp = source.get("bp_rp", np.nan)
+        has_color = bp_rp is not None and np.isfinite(bp_rp)
+        color = float(bp_rp) if has_color else None
+        if wavelength_angstrom is not None and np.isfinite(wavelength_angstrom):
+            wave = float(wavelength_angstrom)
+            if wave < 2000.0:
+                if has_color:
+                    dmag = max(-2.25, 5.5 * color - 1.5)
+                    factor = 10.0 ** (-0.4 * dmag)
+                else:
+                    factor = 1.0 if g_val > 18.0 else 8.0
+            elif wave < 3300.0:
+                if has_color:
+                    dmag = max(-1.75, 4.0 * color - 0.8)
+                    factor = 10.0 ** (-0.4 * dmag)
+                else:
+                    factor = 1.0 if g_val > 18.0 else 6.3
+            elif wave <= 10500.0:
+                if has_color:
+                    if wave < 5000.0:
+                        dmag = max(-1.0, 0.9 * color - 0.8)
+                        factor = 10.0 ** (-0.4 * dmag)
+                    else:
+                        factor = min(6.0, max(1.8, 10.0 ** (0.4 * (0.45 * max(color, 0.0) + 0.5))))
+                else:
+                    factor = 6.0
+            else:
+                if has_color:
+                    factor = min(35.0, max(2.2, 10.0 ** (0.4 * (1.15 * max(color, 0.0) + 0.5))))
+                else:
+                    factor = 30.0
+        else:
+            factor = 15.0
+        return float(flux_g * factor)
+
+    @staticmethod
+    def _empirical_noise_floor(flux, valid, galaxy_mask=None, psf_fwhm=None):
+        """Gradient-immune sky noise estimate from 2nd spatial differences outside the galaxy."""
+        sky_valid = valid if (galaxy_mask is None or not np.any(galaxy_mask)) else (valid & ~galaxy_mask)
+        fwhm = 2.5 if (psf_fwhm is None or not np.isfinite(psf_fwhm) or psf_fwhm <= 0) else float(psf_fwhm)
+        step = max(2, int(math.ceil(1.5 * max(fwhm, 1.0))))
+        ny, nx = flux.shape
+        parts = []
+        if nx > 2 * step:
+            vx = sky_valid[:, step:-step] & sky_valid[:, :-2 * step] & sky_valid[:, 2 * step:]
+            if np.any(vx):
+                dx = flux[:, step:-step] - 0.5 * (flux[:, :-2 * step] + flux[:, 2 * step:])
+                parts.append(dx[vx])
+        if ny > 2 * step:
+            vy = sky_valid[step:-step, :] & sky_valid[:-2 * step, :] & sky_valid[2 * step:, :]
+            if np.any(vy):
+                dy = flux[step:-step, :] - 0.5 * (flux[:-2 * step, :] + flux[2 * step:, :])
+                parts.append(dy[vy])
+        if not parts:
+            return None
+        diffs = np.concatenate(parts)
+        if diffs.size < 64:
+            return None
+        median = float(np.median(diffs))
+        mad_sigma = 1.4826 * float(np.median(np.abs(diffs - median))) / math.sqrt(1.5)
+        return mad_sigma if math.isfinite(mad_sigma) and mad_sigma > 0 else None
+
+    @classmethod
+    def _calibrate_band_sigma(cls, flux, sigma, valid, galaxy_mask=None, psf_fwhm=None):
+        """Scale ``sigma`` up when correlated sky/coadd noise exceeds propagated white errors."""
+        empirical = cls._empirical_noise_floor(flux, valid, galaxy_mask, psf_fwhm)
+        if empirical is None or not np.any(valid):
+            return sigma
+        sky_valid = valid if (galaxy_mask is None or not np.any(galaxy_mask)) else (valid & ~galaxy_mask)
+        sample = sigma[sky_valid if np.count_nonzero(sky_valid) >= 32 else valid]
+        reference = float(np.nanmedian(sample)) if sample.size else math.nan
+        if math.isfinite(reference) and reference > 0 and empirical > reference:
+            return sigma * (empirical / reference)
+        return sigma
+
     @classmethod
     def _representative_band(cls, image_set, galaxy_name, observatory, group, gaia_config,
-                             galaxy_mask):
+                             galaxy_mask, psf_fwhm=None):
         label = f"{observatory}/{group[0]}" + (f"-{group[-1]}" if len(group) > 1 else "")
+        headers = getattr(image_set, "header", {}).get(galaxy_name, {}).get(observatory, {})
         if len(group) == 1:
+            band0 = group[0]
             return cls._band_record(
                 label,
-                image_set.data[galaxy_name][observatory][group[0]],
-                cls._band_error(image_set, galaxy_name, observatory, group[0]),
-                cls._band_settings(gaia_config, observatory, group[0]),
+                image_set.data[galaxy_name][observatory][band0],
+                cls._band_error(image_set, galaxy_name, observatory, band0),
+                cls._band_settings(gaia_config, observatory, band0),
                 galaxy_mask,
+                psf_fwhm=psf_fwhm,
+                observatory=observatory,
+                band=band0,
+                header=headers.get(band0),
+                wavelength=cls._band_wavelength(image_set, observatory, band0),
             )
         weight = weighted = saturated = None
+        mjy_scales = []
+        wavelengths = []
+        all_calibrated = True
         for band in group:
+            header = headers.get(band)
+            wavelength = cls._band_wavelength(image_set, observatory, band)
             record = cls._band_record(
                 band,
                 image_set.data[galaxy_name][observatory][band],
                 cls._band_error(image_set, galaxy_name, observatory, band),
                 cls._band_settings(gaia_config, observatory, band),
                 galaxy_mask,
+                psf_fwhm=psf_fwhm,
+                observatory=observatory,
+                band=band,
+                header=header,
+                wavelength=wavelength,
+                calibrate_sigma=False,
             )
             if weight is None:
                 weight = np.zeros(record["flux"].shape)
@@ -2801,43 +2957,73 @@ class Masking:
             weight[valid] += inverse
             weighted[valid] += inverse * flux
             saturated |= record["saturated"]
+            if record.get("mjy_per_unit") is not None:
+                mjy_scales.append(scale * float(record["mjy_per_unit"]))
+            else:
+                all_calibrated = False
+            if wavelength is not None and np.isfinite(wavelength):
+                wavelengths.append(float(wavelength))
         valid = weight > 0
         coadd = np.zeros(weight.shape)
         sigma = np.full(weight.shape, np.nan)
         coadd[valid] = weighted[valid] / weight[valid]
         sigma[valid] = 1.0 / np.sqrt(weight[valid])
         sky, rms = cls._sky_statistics(coadd, valid, galaxy_mask)
-        return {"label": label, "flux": coadd, "sigma": sigma, "valid": valid,
-                "saturated": saturated, "sky": sky, "rms": rms}
+        sigma = cls._calibrate_band_sigma(coadd, sigma, valid, galaxy_mask, psf_fwhm)
+        return {
+            "label": label, "flux": coadd, "sigma": sigma, "valid": valid,
+            "saturated": saturated, "sky": sky, "rms": rms,
+            "mjy_per_unit": (
+                float(len(mjy_scales) / np.sum(1.0 / np.asarray(mjy_scales, dtype=float)))
+                if (all_calibrated and mjy_scales)
+                else None
+            ),
+            "wavelength": float(np.median(wavelengths)) if wavelengths else None,
+        }
 
     @classmethod
-    def _band_record(cls, label, image, error, gaia_config, galaxy_mask):
+    def _band_record(cls, label, image, error, gaia_config, galaxy_mask, *, psf_fwhm=None,
+                     observatory=None, band=None, header=None, wavelength=None,
+                     calibrate_sigma=True):
         """One image with its statistical error; the sky rms replaces missing errors."""
         flux, sigma, valid = cls._usable_band(image, error, gaia_config)
         sky, rms = cls._sky_statistics(flux, valid, galaxy_mask)
         sigma[~np.isfinite(sigma)] = rms
+        if calibrate_sigma:
+            sigma = cls._calibrate_band_sigma(flux, sigma, valid, galaxy_mask, psf_fwhm)
         level = gaia_config.get("saturation_level")
         with np.errstate(invalid="ignore"):
             saturated = (
                 np.zeros(flux.shape, dtype=bool) if level is None
                 else valid & (flux >= float(level))
             )
-        return {"label": str(label), "flux": flux, "sigma": sigma, "valid": valid,
-                "saturated": saturated, "sky": sky, "rms": rms}
+        return {
+            "label": str(label), "flux": flux, "sigma": sigma, "valid": valid,
+            "saturated": saturated, "sky": sky, "rms": rms,
+            "mjy_per_unit": cls._unit_scale_to_mjy(observatory, band, header),
+            "wavelength": wavelength,
+        }
 
     @classmethod
     def _stack_segmentation_mask(cls, representative, galaxy_mask, geometry, protected, position,
-                                 psf_fwhm, gaia_config):
+                                 psf_fwhm, gaia_config, exclude_mask=None):
         """Circles on the sources of the S/N stack that do not belong to the galaxy."""
         shape = galaxy_mask.shape
+        excluded = None
+        if exclude_mask is not None and np.any(exclude_mask):
+            # Dilate excluded Gaia stars slightly on the detection stack so <2-sigma
+            # stellar skirts do not stack across many bands into 5-sigma ring segments.
+            skirt = max(1, int(round(0.5 * max(float(psf_fwhm), 1.0))))
+            excluded = binary_dilation(exclude_mask, structure=np.ones((3, 3)), iterations=skirt)
         total = np.zeros(shape)
         count = np.zeros(shape)
         for item in representative:
-            valid = item["valid"]
+            valid = item["valid"] if excluded is None else (item["valid"] & ~excluded)
             total[valid] += (item["flux"][valid] - item["sky"]) / item["sigma"][valid]
             count[valid] += 1
         valid = count > 0
-        stack = total / np.sqrt(np.maximum(count, 1.0))
+        stack = np.zeros(shape)
+        stack[valid] = total[valid] / np.sqrt(np.maximum(count[valid], 1.0))
         level, rms = cls._sky_statistics(stack, valid, galaxy_mask)
         segment_map = detect_sources(
             stack,
@@ -2848,8 +3034,13 @@ class Masking:
             return np.zeros(shape, dtype=bool)
         labels = np.array(segment_map.data, copy=True)
         keep = set()
+        ny, nx = shape
+        pos_rc = None
         if position is not None:
-            keep.add(int(labels[int(round(position[1])), int(round(position[0]))]))
+            pr, pc = int(round(position[1])), int(round(position[0]))
+            if 0 <= pr < ny and 0 <= pc < nx:
+                pos_rc = (pr, pc)
+                keep.add(int(labels[pr, pc]))
         if gaia_config.get("protect_galaxy_segmentation", True):
             region = protected.copy()
             if geometry is not None:
@@ -2857,6 +3048,17 @@ class Masking:
                 region |= cls.galaxy_ellipse_mask(
                     cls, shape, {**geometry, "a": geometry["a"] * scale, "b": geometry["b"] * scale}
                 )
+            # Protect outer spiral arms connected to the galaxy down to 2 sigma on the
+            # star-masked stack so extended outer HII complexes are not masked as field sources.
+            isophote = valid & (stack > level + 2.0 * rms)
+            if pos_rc is not None:
+                isophote[pos_rc] = True
+            iso_labels, _ = label_regions(isophote, structure=np.ones((3, 3)))
+            seeds = set(int(val) for val in np.unique(iso_labels[region]) if val > 0)
+            if pos_rc is not None and iso_labels[pos_rc] > 0:
+                seeds.add(int(iso_labels[pos_rc]))
+            if seeds:
+                region |= np.isin(iso_labels, list(seeds))
             keep.update(int(label) for label in np.unique(labels[region]))
         labels[np.isin(labels, list(keep))] = 0
         return cls.circular_segmentation_mask(
@@ -2905,7 +3107,7 @@ class Masking:
     def single_band_contamination_mask(cls, image, header, psf_fwhm, candidates, gaia_config,
                                        error=None, psf_profile=None, debug_stats=None,
                                        masked_sources=None, rejected_sources=None,
-                                       position=None):
+                                       position=None, observatory=None, band=None):
         """Contamination mask of one image (bands without a common grid)."""
         geometry = cls.galaxy_segmentation_geometry(
             cls, np.nan_to_num(np.asarray(image, dtype=float)),
@@ -2914,7 +3116,17 @@ class Masking:
             position=position,
         )
         galaxy_mask = cls.galaxy_ellipse_mask(cls, image.shape, geometry)
-        record = cls._band_record("image", image, error, gaia_config, galaxy_mask)
+        wavelength = None
+        if band is not None:
+            match = re.fullmatch(r"m(\d+(?:\.\d+)?)w?", str(band).strip())
+            if match:
+                wavelength = 10.0 * float(match.group(1))
+            elif str(observatory or "").strip().casefold() == "galex":
+                wavelength = {"fuv": 1535.08, "nuv": 2300.78}.get(str(band).strip().casefold())
+        record = cls._band_record(
+            "image", image, error, gaia_config, galaxy_mask, psf_fwhm=psf_fwhm,
+            observatory=observatory, band=band, header=header, wavelength=wavelength,
+        )
         if psf_profile is None:
             psf_profile = cls.moffat_profile(psf_fwhm, gaia_config.get("psf_moffat_beta", 3.0))
         mask, stars = cls.contamination_star_mask(
@@ -3016,12 +3228,16 @@ class Masking:
         stats.setdefault("below_contamination_skips", 0)
         stats.setdefault("masked_sources", 0)
         positions = np.array([(star["x"], star["y"]) for star in nearby], dtype=float)
+        stamp_half = max(1, int(math.ceil(5.0 * max(float(psf_fwhm), 1.0))))
+        yy_psf, xx_psf = np.mgrid[-stamp_half:stamp_half + 1, -stamp_half:stamp_half + 1]
+        psf_area_pix = max(1.0, float(np.sum(psf_profile(np.hypot(xx_psf, yy_psf)))))
         stars = []
         for index, source in enumerate(nearby):
             x, y = source["x"], source["y"]
             others = np.delete(positions, index, axis=0)
             radius, band = cls.contamination_radius(
-                representative, x, y, others, psf_fwhm, maximum, psf_profile, gaia_config
+                representative, x, y, others, psf_fwhm, maximum, psf_profile, gaia_config,
+                source=source, psf_area_pix=psf_area_pix,
             )
             stars.append({
                 "x": x, "y": y, "radius": radius, "band": band,
@@ -3051,7 +3267,7 @@ class Masking:
 
     @classmethod
     def contamination_radius(cls, representative, x, y, others, psf_fwhm, max_radius, psf_profile,
-                             gaia_config):
+                             gaia_config, source=None, psf_area_pix=None):
         """Largest mask radius [pixel] of a star over the bands and the band that sets it.
 
         0 when the star is not detected or stays below the contamination threshold in
@@ -3070,13 +3286,17 @@ class Masking:
         dx, dy = xx - x, yy - y
         rr = np.hypot(dx, dy)
         fit_radius = min(half, max(_FIT_RADIUS_FWHM * psf_fwhm, _FIT_RADIUS_MIN_PIXELS))
+        core_radius = max(0.75, 0.5 * psf_fwhm)
         window = rr <= fit_radius
         reach = fit_radius + 1.2 * psf_fwhm
         if len(others):
             close = np.all(np.abs(others - (x, y)) <= reach, axis=1)
             for ox, oy in others[close]:
-                window &= np.hypot(xx - ox, yy - oy) > 1.2 * psf_fwhm
-        # The curvature is measured inside the window; it is not extrapolated beyond it.
+                r_other = np.hypot(xx - ox, yy - oy)
+                # Never punch out pixels closer to (x, y) than to a close companion, or
+                # inside (x, y)'s own core, so visual binaries keep a constrained core fit.
+                window &= ~((r_other <= 1.2 * psf_fwhm) & (r_other < rr) & (rr > core_radius))
+        # Plane and curvature are measured inside the window and clamped beyond it.
         inside = np.minimum(1.0, fit_radius / np.maximum(rr, 1e-9))
         qx, qy = dx * inside / fit_radius, dy * inside / fit_radius
         def clear():
@@ -3085,20 +3305,26 @@ class Masking:
             if len(others):
                 near = np.all(np.abs(others - (x, y)) <= half + 1.2 * psf_fwhm, axis=1)
                 for ox, oy in others[near]:
-                    free &= np.hypot(xx - ox, yy - oy) > 1.2 * psf_fwhm
+                    r_other = np.hypot(xx - ox, yy - oy)
+                    free &= ~((r_other <= 1.2 * psf_fwhm) & (r_other < rr) & (rr > core_radius))
             return free
 
         geometry = {
             "rr": rr, "window": window, "profile": psf_profile(rr),
             "dx": dx, "dy": dy, "half": half, "fit_radius": fit_radius, "clear": clear,
-            "plane": (np.ones(rr.shape), dx / fit_radius, dy / fit_radius),
+            "plane": (np.ones(rr.shape), qx, qy),
             "curvature": (qx * qx, qx * qy, qy * qy),
             "slices": (slice(y0, y1), slice(x0, x1)),
         }
+        if psf_area_pix is None and source is not None:
+            stamp_half = max(1, int(math.ceil(5.0 * max(float(psf_fwhm), 1.0))))
+            yy_psf, xx_psf = np.mgrid[-stamp_half:stamp_half + 1, -stamp_half:stamp_half + 1]
+            psf_area_pix = max(1.0, float(np.sum(psf_profile(np.hypot(xx_psf, yy_psf)))))
         best, label = 0.0, None
         for band in representative:
             radius = cls._band_contamination_radius(
-                band, geometry, psf_fwhm, max_radius, psf_profile, gaia_config
+                band, geometry, psf_fwhm, max_radius, psf_profile, gaia_config,
+                source=source, psf_area_pix=psf_area_pix,
             )
             if radius > best:
                 best, label = radius, band["label"]
@@ -3106,7 +3332,7 @@ class Masking:
 
     @classmethod
     def _band_contamination_radius(cls, band, geometry, psf_fwhm, max_radius, psf_profile,
-                                   gaia_config):
+                                   gaia_config, source=None, psf_area_pix=None):
         """Mask radius [pixel] of one star in one band, 0 when it needs no mask there."""
         flux = band["flux"][geometry["slices"]]
         sigma = band["sigma"][geometry["slices"]]
@@ -3120,11 +3346,19 @@ class Masking:
         core_radius = max(0.75, 0.5 * psf_fwhm)
         innermost = float(rr[usable].min()) if np.any(usable) else math.inf
 
+        amplitude_cap = None
+        if (source is not None and psf_area_pix is not None and not np.any(saturated)
+                and band.get("mjy_per_unit")):
+            max_flux = cls._max_star_flux_mjy(source, band.get("wavelength"), gaia_config)
+            if max_flux is not None:
+                amplitude_cap = (max_flux / float(psf_area_pix)) / float(band["mjy_per_unit"])
+
         def crossing(background, level, amplitude, inner_radius, star_center, inner_sigma):
+            # Pass positional arguments so unit-test spies wrapping _crossing_radius(*args) work.
             return cls._crossing_radius(
                 flux - background, background, sigma, valid, rr, psf_profile, band["sky"],
                 level, amplitude, inner_radius, star_center, inner_sigma, max_radius, minimum,
-                gaia_config,
+                gaia_config, geometry["dx"], geometry["dy"], psf_fwhm, amplitude_cap,
             )
 
         if innermost > core_radius:
@@ -3153,6 +3387,8 @@ class Masking:
                     radius = max(1.5 * saturated_radius + psf_fwhm, minimum)
             return float(min(radius, max_radius))
 
+        if not np.any(usable & geometry["window"] & (rr <= max(1.0, 0.75 * psf_fwhm))):
+            return 0.0
         background, level, amplitude, error = cls._fit_star(
             flux, sigma, usable & geometry["window"], geometry, psf_fwhm
         )
@@ -3196,7 +3432,7 @@ class Masking:
     @classmethod
     def _crossing_radius(cls, excess, background, sigma, valid, rr, psf_profile, sky, level,
                          fit, inner_radius, star_center, inner_sigma, max_radius, minimum,
-                         gaia_config):
+                         gaia_config, dx=None, dy=None, psf_fwhm=None, amplitude_cap=None):
         """Radius where the star falls below the contamination threshold (0: never above).
 
         ``fit`` is the fitted amplitude and its error. ``star_center``, ``level`` and
@@ -3212,25 +3448,51 @@ class Masking:
         ):
             # Not constrained by the data.
             amplitude = 0.0
+        capped = False
+        if amplitude_cap is not None and np.isfinite(amplitude_cap) and amplitude_cap >= 0:
+            if amplitude > amplitude_cap:
+                amplitude = float(amplitude_cap)
+                capped = True
+            if star_center is not None and star_center > amplitude_cap:
+                star_center = float(amplitude_cap)
+                capped = True
+
         has_core = star_center is not None
         if has_core:
             inner_excess, amplitude_here = star_center, amplitude
         else:
+            # Off-image or coreless stars require a statistically detected wing decay
+            # that does not peak deeper inside the image.
+            if amplitude <= 0:
+                return 0.0
             inner = valid & (rr <= inner_radius)
-            inner_excess = float(np.median(excess[inner]))
+            inner_count = int(np.count_nonzero(inner))
+            if inner_count == 0:
+                return 0.0
             inner_sigma = float(np.median(sigma[inner]))
+            fwhm_step = 2.5 if (psf_fwhm is None or psf_fwhm <= 0) else float(psf_fwhm)
+            next_ring = valid & (rr > inner_radius) & (rr <= inner_radius + max(1.5, fwhm_step))
+            if np.any(next_ring) and (
+                float(np.max(excess[next_ring])) > float(np.max(excess[inner])) + 3.0 * inner_sigma
+            ):
+                return 0.0
+            inner_excess = float(np.median(excess[inner]))
             level = float(np.median(background[inner]))
             profile = float(psf_profile(np.median(rr[inner])))
             # The wings alone constrain the amplitude poorly: not above the data.
-            highest = inner_excess + 3.0 * inner_sigma / math.sqrt(np.count_nonzero(inner))
+            highest = inner_excess + 3.0 * inner_sigma / math.sqrt(inner_count)
             amplitude = min(amplitude, max(highest, 0.0) / max(profile, 1e-12))
             amplitude_here = amplitude * profile
 
         # Innermost pixels first: most stars are decided there.
-        star_here = max(amplitude_here, inner_excess if np.isfinite(inner_excess) else 0.0)
-        detection = max(
-            amplitude / amplitude_error if amplitude_error > 0 else 0.0, star_here / inner_sigma
+        star_here = max(
+            amplitude_here, inner_excess if (has_core and np.isfinite(inner_excess)) else 0.0
         )
+        detection = (
+            amplitude / amplitude_error if (amplitude_error > 0 and not capped) else 0.0
+        )
+        if inner_sigma is not None and inner_sigma > 0:
+            detection = max(detection, star_here / inner_sigma)
         if detection < detect_sigma:
             return 0.0
         if star_here <= math.hypot(alpha * inner_sigma, tolerance * max(level - sky, 0.0)):
@@ -3252,21 +3514,60 @@ class Masking:
             medians[0] = center
             return medians
 
+        def symmetric_shell_excess(values, center):
+            if dx is None or dy is None:
+                return shell_medians(values, center)
+            fwhm_val = 2.5 if (psf_fwhm is None or psf_fwhm <= 0) else float(psf_fwhm)
+            core_shell = max(1, int(math.ceil(1.5 * fwhm_val)))
+            ordered_vals = values[inside][order]
+            ordered_dx = dx[inside][order]
+            ordered_dy = dy[inside][order]
+            medians = np.full(shells.size, np.nan)
+            medians[0] = center
+            for shell in range(1, shells.size):
+                start, stop = edges[shell], edges[shell + 1]
+                if stop <= start:
+                    continue
+                sv = ordered_vals[start:stop]
+                if shell <= core_shell:
+                    medians[shell] = np.median(sv)
+                    continue
+                sdx, sdy = ordered_dx[start:stop], ordered_dy[start:stop]
+                quad_medians = []
+                for sx in (-1, 1):
+                    for sy in (-1, 1):
+                        qmask = (sx * sdx >= 0) & (sy * sdy >= 0)
+                        if np.count_nonzero(qmask) >= 2:
+                            quad_medians.append(float(np.median(sv[qmask])))
+                if len(quad_medians) >= 3:
+                    medians[shell] = min(quad_medians)
+                else:
+                    medians[shell] = float(np.percentile(sv, 25.0))
+            return medians
+
         grid = _PROFILE_STEP * np.arange(int(math.floor(max_radius / _PROFILE_STEP)) + 1)
 
         def on_grid(medians):
             good = np.isfinite(medians)
             return np.interp(grid, shells[good], medians[good])
 
-        measured = np.maximum(shell_medians(excess, inner_excess if has_core else np.nan), 0.0)
-        # Never rising outwards: a spiral arm or knot cannot extend the star.
-        measured = np.minimum.accumulate(np.where(np.isfinite(measured), measured, np.inf))
-        finite = np.isfinite(measured)
-        if np.any(finite):
-            measured = np.where(finite, measured, measured[finite][0])
+        if has_core and not capped:
+            measured = np.maximum(symmetric_shell_excess(excess, inner_excess), 0.0)
+            # Never rising outwards: a spiral arm or knot cannot extend the star.
+            measured = np.minimum.accumulate(np.where(np.isfinite(measured), measured, np.inf))
+            finite = np.isfinite(measured)
+            if np.any(finite):
+                measured = np.where(finite, measured, measured[finite][0])
+            else:
+                measured = np.zeros(shells.size)
+            measured_grid = np.interp(grid, shells, measured)
+            if amplitude_cap is not None:
+                fwhm_val = 2.5 if (psf_fwhm is None or psf_fwhm <= 0) else float(psf_fwhm)
+                wing_env = np.maximum(psf_profile(grid), cls.moffat_profile(fwhm_val, 2.0)(grid))
+                measured_grid = np.minimum(measured_grid, float(amplitude_cap) * wing_env)
+            star = np.maximum(amplitude * psf_profile(grid), measured_grid)
         else:
-            measured = np.zeros(shells.size)
-        star = np.maximum(amplitude * psf_profile(grid), np.interp(grid, shells, measured))
+            star = amplitude * psf_profile(grid)
         galaxy = np.maximum(on_grid(shell_medians(background, level)) - sky, 0.0)
         noise = on_grid(shell_medians(sigma, inner_sigma))
         difference = star - np.hypot(alpha * noise, tolerance * galaxy)

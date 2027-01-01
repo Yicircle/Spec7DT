@@ -851,6 +851,150 @@ class SegmentationTests(QuietTestCase):
             center = (self.SIZE - 1) / 2
             self.assertFalse(mask[np.hypot(xx - center, yy - center) < 12].any())
 
+    def test_outer_spiral_arm_connected_at_two_sigma_is_protected_from_segmentation(self):
+        shape = (self.SIZE, self.SIZE)
+        rng = np.random.default_rng(19)
+        yy, xx = np.indices(shape)
+        center = (self.SIZE - 1) / 2
+        # Compact bright bulge + faint 3-sigma bridge to an outer 25-sigma HII complex.
+        galaxy = 80.0 * np.exp(-np.hypot(xx - center, yy - center) / 3.0)
+        bridge = (np.abs(xx - center) <= 2) & (yy >= center) & (yy <= center + 26)
+        galaxy[bridge] = np.maximum(galaxy[bridge], 0.8)
+        galaxy += moffat(shape, center, center + 26, self.FWHM, 8.0)
+        # Detached background source far from the 2-sigma galaxy bridge.
+        image = galaxy + rng.normal(0, 0.2, shape)
+        image[10:12, 10:13] += 20.0
+        keys = {("7DT", "m650"): 0.2}
+        image_set = make_image_set({key: image for key in keys}, self.header, keys)
+        with mock.patch.object(Masking, "load_gaia_catalog", return_value=None):
+            mask = run_mask(image_set, StarMaskConfig(
+                query=False, fallback_fwhm_arcsec=self.FWHM * PIXEL_SCALE
+            ))["7DT", "m650"]
+        self.assertFalse(mask[int(center + 26), int(center)])
+        self.assertTrue(mask[10:12, 10:13].all())
+
+
+class RealGalaxyRegressionTests(QuietTestCase):
+    """Regressions uncovered on extended spiral galaxies (NGC3627, NGC0628) in 0.19.2."""
+
+    SIZE, FWHM, SIGMA = 121, 2.75, 0.5
+
+    def test_close_binary_pair_on_disk_does_not_blow_up(self):
+        header = make_header(self.SIZE)
+        image = (
+            disk(self.SIZE, peak=250.0, scale_length=18.0)
+            + moffat((self.SIZE, self.SIZE), 72.0, 62.0, self.FWHM, 120.0)
+            + moffat((self.SIZE, self.SIZE), 72.6, 62.2, self.FWHM, 40.0)
+            + np.random.default_rng(21).normal(0, self.SIGMA, (self.SIZE, self.SIZE))
+        )
+        key = ("7DT", "m650")
+        image_set = make_image_set({key: image}, header, {key: self.SIGMA})
+        catalog = star_rows(header, [(72.0, 62.0, {}), (72.6, 62.2, {})])
+        config = StarMaskConfig(
+            query=False, catalog=catalog, segmentation_mask=False,
+            fallback_fwhm_arcsec=self.FWHM * PIXEL_SCALE,
+        )
+        run_mask(image_set, config)
+        stars = image_set._galaxy_mask_cache[GALAXY]["stars"]
+        self.assertEqual(len(stars), 2)
+        for star in stars:
+            self.assertGreater(star["radius"], 0.0)
+            self.assertLess(star["radius"], 7.0)
+
+    def test_distant_off_image_star_ignores_border_feature(self):
+        rng = np.random.default_rng(23)
+        image = rng.normal(0, self.SIGMA, (81, 81))
+        # Unrelated positive source near the left edge, 15 px from an invisible off-image star.
+        image += moffat((81, 81), 2.0, 40.0, self.FWHM, 12.0)
+        config = Masking._gaia_config(StarMaskConfig())
+        record = Masking._band_record(
+            "7DT/m650", image, np.full(image.shape, self.SIGMA), config, None,
+            psf_fwhm=self.FWHM,
+        )
+        radius, _ = Masking.contamination_radius(
+            [record], -15.0, 40.0, np.empty((0, 2)), self.FWHM, 19.5,
+            Masking.moffat_profile(self.FWHM), config,
+        )
+        self.assertEqual(radius, 0.0)
+
+    def test_one_sided_galaxy_arm_does_not_inflate_bright_star_halo(self):
+        rng = np.random.default_rng(29)
+        shape = (101, 101)
+        yy, xx = np.indices(shape)
+        # Bright star at (50, 50) next to an extended bright galaxy disk occupying x < 42.
+        star_img = moffat(shape, 50.0, 50.0, self.FWHM, 4000.0)
+        galaxy_arm = 150.0 * np.exp(-np.hypot(np.maximum(44.0 - xx, 0.0), (yy - 50.0) * 0.5) / 14.0)
+        galaxy_arm = np.where(xx < 47, galaxy_arm, 0.0)
+        config = Masking._gaia_config(StarMaskConfig())
+        rec_iso = Masking._band_record(
+            "7DT/m650", star_img + rng.normal(0, self.SIGMA, shape),
+            np.full(shape, self.SIGMA), config, None, psf_fwhm=self.FWHM,
+        )
+        rec_arm = Masking._band_record(
+            "7DT/m650", star_img + galaxy_arm + rng.normal(0, self.SIGMA, shape),
+            np.full(shape, self.SIGMA), config, None, psf_fwhm=self.FWHM,
+        )
+        r_iso, _ = Masking.contamination_radius(
+            [rec_iso], 50.0, 50.0, np.empty((0, 2)), self.FWHM, 19.5,
+            Masking.moffat_profile(self.FWHM), config,
+        )
+        r_arm, _ = Masking.contamination_radius(
+            [rec_arm], 50.0, 50.0, np.empty((0, 2)), self.FWHM, 19.5,
+            Masking.moffat_profile(self.FWHM), config,
+        )
+        self.assertLess(abs(r_arm - r_iso), 2.0)
+        self.assertLess(r_arm, 12.0)
+
+    def test_correlated_coadd_noise_calibrates_sigma(self):
+        rng = np.random.default_rng(31)
+        shape = (81, 81)
+        header = make_header(81)
+        shared_sky = rng.normal(0, 2.0, shape)
+        keys = [("7DT", f"m{400 + 25 * i}") for i in range(12)]
+        images = {key: shared_sky + rng.normal(0, 0.3, shape) for key in keys}
+        errors = {key: 1.0 for key in keys}
+        image_set = make_image_set(images, header, errors)
+        config = Masking._gaia_config(StarMaskConfig())
+        groups = Masking.representative_bands(
+            image_set, GALAXY, keys, config, np.zeros(shape, dtype=bool), psf_fwhm=self.FWHM
+        )
+        for group in groups:
+            # Without calibration 6 correlated bands would report sigma ~ 1/sqrt(6) = 0.41
+            # while actual sky noise is ~2.0.
+            self.assertGreater(float(np.nanmedian(group["sigma"])), 1.6)
+
+    def test_calibrated_faint_red_star_on_uv_hii_knot_is_not_masked(self):
+        shape = (81, 81)
+        rng = np.random.default_rng(37)
+        hdr_fuv = make_header(81)
+        hdr_fuv["BUNIT"] = "mJy"
+        hdr_opt = make_header(81)
+        hdr_opt["BUNIT"] = "mJy"
+        # Galaxy disk + compact HII knot (bright in FUV and optical) under a projected
+        # G = 20.1, BP-RP = 1.8 Milky Way M-dwarf whose true flux is <0.5% of the knot.
+        gal_opt = disk(81, peak=1.5, scale_length=14.0) + moffat(shape, 46.0, 40.0, self.FWHM, 0.30)
+        gal_fuv = disk(81, peak=0.04, scale_length=14.0) + moffat(shape, 46.0, 40.0, self.FWHM, 0.025)
+        images = {
+            ("GALEX", "FUV"): gal_fuv + rng.normal(0, 0.0005, shape),
+            ("7DT", "m650"): gal_opt + rng.normal(0, 0.003, shape),
+        }
+        headers = {("GALEX", "FUV"): hdr_fuv, ("7DT", "m650"): hdr_opt}
+        errors = {("GALEX", "FUV"): 0.0005, ("7DT", "m650"): 0.003}
+        image_set = make_image_set(images, headers, errors)
+        wavelengths = {"FUV": 1535.08, "m650": 6500.0}
+        image_set.filter_inst = SimpleNamespace(
+            get_filter=lambda name, facility: SimpleNamespace(pivot_wavelength=wavelengths[name])
+        )
+        catalog = star_rows(hdr_opt, [(46.0, 40.0, {"Gmag": 20.1, "bp_rp": 1.8})])
+        config = StarMaskConfig(
+            query=False, catalog=catalog, segmentation_mask=False,
+            fallback_fwhm_arcsec=self.FWHM * PIXEL_SCALE,
+        )
+        masks = run_mask(image_set, config)
+        self.assertEqual(image_set._galaxy_mask_cache[GALAXY]["stars"][0]["radius"], 0.0)
+        for mask in masks.values():
+            self.assertFalse(mask.any())
+
 
 if __name__ == "__main__":
     unittest.main()

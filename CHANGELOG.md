@@ -4,6 +4,36 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [0.19.2] — 2027-01-02
+
+### Fixed
+- **Foreground-star contamination masking on extended galaxies (`StarMaskConfig`)**:
+  - Close Gaia visual binaries and crowded pairs (`separation < 1.2 * PSF_FWHM`)
+    no longer punch out the target star's own core from the fit window,
+    preventing ill-conditioned wing-only polynomial fits from blowing up to
+    `max_radius_arcsec` (`120"`) across galaxy disks, and clamping local
+    background plane terms outside `fit_radius`.
+  - Representative single-band and multi-band coadd noise maps (`_band_record`,
+    `_representative_band`) are now calibrated against a gradient-immune
+    second-difference sky noise floor outside the galaxy, preventing correlated
+    resampling / inter-channel sky residuals from underestimating `sigma` by
+    `2–6x` and over-masking faint stars or border ripples.
+  - Off-image / coreless Gaia candidates (`innermost > core_radius`) now require
+    a statistically significant radially decaying wing fit before masking, and
+    bright-star empirical halo profiles beyond `1.5 * PSF_FWHM` use an
+    azimuthally symmetric quadrant estimator so adjacent one-sided galaxy spiral
+    arms or disks are not mistaken for symmetric stellar wings.
+  - On flux-calibrated images (`7DT`, `GALEX`, `SPHEREx`, `mJy`, etc.),
+    unsaturated faint stars (`G > no_astrometry_gmag_max`) apply a conservative
+    `Gmag` / `BP-RP` stellar flux upper bound so compact galaxy HII knots,
+    bar ends, and spiral-arm ridges projected behind faint Milky Way M-dwarfs
+    are not masked as bright stars.
+  - Unified segmentation masking (`build_galaxy_unified_mask`,
+    `_stack_segmentation_mask`) now runs on the star-masked S/N stack and
+    protects outer spiral arms connected to the galaxy down to `2 sigma`,
+    preventing confirmed Gaia stars from being inflated to segmentation circles
+    and protecting extended outer HII complexes when `r25_arcsec` is not given.
+
 ## [0.19.1] — 2027-01-02
 
 ### Fixed
