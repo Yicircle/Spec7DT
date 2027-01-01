@@ -4,6 +4,34 @@ All notable changes to Spec7DT are recorded here. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Checkpoints can be resumed only
 with the exact Spec7DT version that wrote them.
 
+## [0.19.1] — 2027-01-02
+
+### Fixed
+- **Safe PSF matching with heterogeneous wing scope (`SafePSFConfig.wing_scope_policy`)**:
+  - Core-only targets (`wing_light_modeled=False`, including default
+    PSF-homogenized `SPHEREx` cubes without `psf_wing_model=True` and
+    `header-gaussian` fallbacks) previously rejected or stalled on input PSFs
+    that carry extended outer wings (for example Aniano et al. 2011 `GALEX`
+    `r <= 128"` PSFs with `5–10%` wing flux outside the core), because no
+    non-negative kernel can remove outer source wings to match a wingless
+    Gaussian target within `encircled_energy_tolerance=0.01`.
+  - With `wing_scope_policy="match_target"` (the default), extended-wing source
+    PSFs are smoothly cosine-tapered to the modeled core scope before solving
+    core-to-core under the full strict QC tolerances (`EE < 1%`, `L1 < 2%`),
+    preserving `sum(kernel) == 1` while recording `PSFWINGF` /
+    `unmodeled_wing_fraction` and emitting an explicit info alert. Targets that
+    model wings (`psf_wing_model=True` or empirical/manifest full-wing targets)
+    and `wing_scope_policy="strict"` perform full-wing matching unchanged.
+  - `_required_kernel_size` now falls back to the core-FWHM width difference
+    whenever outer source wings inflate the source second moment above the
+    target (`variance_source >= variance_target`), preventing the solver from
+    starting at `3–5 px` kernels while keeping pure-Gaussian behavior unchanged.
+  - Native-grid `_match_one` and `_match_ensemble` now skip weaker
+    regularizations on edge-mass-only failures (`_fails_only_on_edge_mass`,
+    matching `0.18.3` binned solves) and reject mathematically impossible
+    encircled-energy trials in `< 1 ms` via an exact finite-stamp non-negative
+    convolution tail bound (`_exceeds_nonnegative_ee_bound`).
+
 ## [0.19.0] — 2027-01-01
 
 ### Added

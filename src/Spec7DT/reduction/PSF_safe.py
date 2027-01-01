@@ -129,6 +129,12 @@ class SafePSFConfig:
     kernel_edge_tolerance: float = 1e-4
     encircled_energy_tolerance: float = 0.01
     l1_tolerance: float = 0.02
+    # Policy when the target PSF models only the core (``wing_light_modeled=False``)
+    # while an input PSF includes an extended outer wing: "match_target" (default)
+    # tapers the input PSF outside its core / the target's modeled core scope and
+    # solves core-to-core under the full QC tolerances (emitting an alert and recording
+    # ``PSFWINGF``); "strict" matches the full input wing against the core-only target.
+    wing_scope_policy: Literal["match_target", "strict"] = "match_target"
     # An output pixel is NaN (flux and error) when more than this fraction of
     # the |kernel| weight falls on invalid input (NaN flux, or an error that is
     # NaN or <= 0) or outside the image. 0.18 (form 2, item 4): 1 %; it was
@@ -169,6 +175,8 @@ class SafePSFConfig:
             raise ValueError("stack_growth_tolerance must lie in (0, 1)")
         if self.analytic_fallback not in {"alert", "error", "allow"}:
             raise ValueError("analytic_fallback must be 'alert', 'error' or 'allow'")
+        if self.wing_scope_policy not in {"match_target", "strict"}:
+            raise ValueError("wing_scope_policy must be 'match_target' or 'strict'")
         if self.max_target_trials < 1:
             raise ValueError("max_target_trials must be positive")
         if self.target_bisection_steps < 0:
@@ -415,22 +423,240 @@ def _passes_qc(metrics, config):
 def _fails_only_on_edge_mass(metrics, config):
     """QC fails on ``kernel_edge_mass`` alone: the kernel is too small.
 
-    The binned solve then goes to the next size without the weaker regularizations,
-    whose bounded solves are the slow ones (0.18.3). The largest size still tries
-    them all. A weaker regularization can sometimes lower the edge mass enough to pass
-    at the same size, so the accepted kernel can be one size larger than before for a
-    source with wings; it passes the same QC. The native-grid loops, where that is more
-    common, keep trying every regularization.
+    The binned and native-grid loops then go to the next size without the weaker
+    regularizations, whose bounded solves are the slow ones (0.18.3, native 0.19.1).
+    The largest size still tries them all. A weaker regularization can sometimes lower
+    the edge mass enough to pass at the same size, so the accepted kernel can be one size
+    larger than before for a source with wings; it passes the same QC.
     """
     return metrics["kernel_edge_mass"] >= config.kernel_edge_tolerance and _passes_qc(
         {**metrics, "kernel_edge_mass": 0.0}, config
     )
 
 
-def _required_kernel_size(variance_source, variance_target):
-    """Odd kernel size covering +-4 sigma of the Gaussian-equivalent matching kernel."""
-    sigma = np.sqrt(max(float(variance_target) - float(variance_source), 0.25))
+def _required_kernel_size(
+    variance_source,
+    variance_target,
+    *,
+    core_sigma_source=0.0,
+    core_sigma_target=0.0,
+):
+    """Odd kernel size covering +-4 sigma of the Gaussian-equivalent matching kernel.
+
+    When an input PSF has extended outer wings, its total second moment can approach or
+    exceed a wingless or narrower-wing target's second moment even though the input core
+    is much sharper. Falling back to the FWHM-based core-sigma difference whenever the
+    second-moment difference is suppressed avoids starting the solver from a 3-5 px kernel,
+    while keeping pure-Gaussian behavior unchanged.
+    """
+    var_diff = float(variance_target) - float(variance_source)
+    core_diff = float(core_sigma_target) ** 2 - float(core_sigma_source) ** 2
+    effective_diff = core_diff if (core_diff > 0.0 and var_diff < 0.5 * core_diff) else var_diff
+    sigma = np.sqrt(max(effective_diff, 0.25))
     return max(3, int(2 * np.ceil(4.0 * sigma) + 1))
+
+
+_FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+
+
+def _core_sigma_pixels(model, native_sampling):
+    scale = float(PixelSampling.from_value(native_sampling).equivalent_scale_arcsec)
+    fwhm = float(getattr(model, "fwhm_arcsec", 0.0) or 0.0)
+    if not (np.isfinite(scale) and scale > 0 and np.isfinite(fwhm) and fwhm > 0):
+        return 0.0
+    return fwhm * _FWHM_TO_SIGMA / scale
+
+
+def _target_scope_provenance(models, sigma_arcsec=0.0):
+    """Propagate generic core-only scope provenance onto a rendered target PSF."""
+    models = list(models)
+    if not models:
+        return {}
+    all_core_only = all(
+        (getattr(item, "provenance", None) or {}).get("wing_light_modeled") is False
+        for item in models
+    )
+    if not all_core_only:
+        return {}
+    scopes = {
+        (getattr(item, "provenance", None) or {}).get("psf_model_scope")
+        for item in models
+    }
+    scopes.discard(None)
+    radii_arcsec = []
+    for item in models:
+        prov = getattr(item, "provenance", None) or {}
+        if prov.get("target_core_scope_arcsec") is not None:
+            radii_arcsec.append(float(prov["target_core_scope_arcsec"]))
+        elif prov.get("validation_radius_pixel") is not None:
+            oversample = float(prov.get("oversample", 1) or 1.0)
+            radii_arcsec.append(
+                float(prov["validation_radius_pixel"]) * float(item.pixel_scale_arcsec) * oversample
+            )
+    broaden = 3.0 * max(float(sigma_arcsec), 0.0)
+    provenance = {"wing_light_modeled": False}
+    if len(scopes) == 1:
+        provenance["psf_model_scope"] = next(iter(scopes))
+    if radii_arcsec:
+        provenance["target_core_scope_arcsec"] = float(max(radii_arcsec) + broaden)
+    return provenance
+
+
+def _align_source_wing_scope(source, source_model, target_model, native_sampling, config):
+    """Align an extended-wing source PSF to a core-only target's modeled core scope.
+
+    Returns ``(array, scope_metrics_or_None)``. No modification is made when
+    ``config.wing_scope_policy != 'match_target'``, when the target models wings
+    (``wing_light_modeled`` is not ``False``), when the source itself is core-only, or
+    when the source light outside the core taper does not exceed half the encircled-energy
+    tolerance.
+    """
+    if getattr(config, "wing_scope_policy", "match_target") != "match_target":
+        return source, None
+    target_prov = getattr(target_model, "provenance", None) or {}
+    if target_prov.get("wing_light_modeled") is not False:
+        return source, None
+    source_prov = getattr(source_model, "provenance", None) or {}
+    if source_prov.get("wing_light_modeled") is False:
+        return source, None
+
+    array = np.asarray(source, dtype=np.float64)
+    total_raw = float(np.sum(array, dtype=np.float64))
+    if not (np.isfinite(total_raw) and total_raw > 0):
+        return source, None
+
+    sampling = PixelSampling.from_value(native_sampling)
+    eq_scale = float(sampling.equivalent_scale_arcsec)
+    val_rad = target_prov.get("target_core_scope_arcsec")
+    if val_rad is None and target_prov.get("validation_radius_pixel") is not None:
+        oversample = float(target_prov.get("oversample", 1) or 1.0)
+        val_rad = (
+            float(target_prov["validation_radius_pixel"])
+            * float(target_model.pixel_scale_arcsec)
+            * oversample
+        )
+    target_scope_arcsec = max(
+        1.2 * float(target_model.fwhm_arcsec),
+        1.5 * float(target_model.r80_arcsec),
+        float(val_rad or 0.0),
+    )
+    source_core_arcsec = max(
+        2.5 * float(source_model.fwhm_arcsec),
+        2.0 * float(source_model.r80_arcsec),
+    )
+    r_core = max(
+        1.5 * float(source_model.r80_arcsec),
+        min(source_core_arcsec, target_scope_arcsec),
+    )
+    taper = max(0.5 * float(source_model.fwhm_arcsec), 1.5 * eq_scale)
+
+    y_px, x_px = _centered_coordinates(array.shape)
+    matrix = np.asarray(sampling.matrix_arcsec, dtype=np.float64)
+    dx_arc = matrix[0, 0] * x_px + matrix[0, 1] * y_px
+    dy_arc = matrix[1, 0] * x_px + matrix[1, 1] * y_px
+    r_arcsec = np.hypot(dx_arc, dy_arc)
+
+    phase = np.clip((r_core + taper - r_arcsec) / taper, 0.0, 1.0)
+    weight = 0.5 - 0.5 * np.cos(np.pi * phase)
+    scoped = array * weight
+    kept = float(np.sum(scoped, dtype=np.float64))
+    if not (np.isfinite(kept) and kept > 0):
+        return source, None
+    wing_fraction = max(0.0, 1.0 - kept / total_raw)
+    if wing_fraction <= 0.5 * float(config.encircled_energy_tolerance):
+        return source, None
+
+    cy, cx = scoped.shape[0] // 2, scoped.shape[1] // 2
+    nz_y, nz_x = np.nonzero(scoped > 0)
+    half_y = min(cy, int(np.max(np.abs(nz_y - cy))) + 1)
+    half_x = min(cx, int(np.max(np.abs(nz_x - cx))) + 1)
+    scoped = scoped[cy - half_y : cy + half_y + 1, cx - half_x : cx + half_x + 1]
+    scoped = scoped / np.sum(scoped, dtype=np.float64)
+    return scoped, {
+        "wing_scope_aligned": 1.0,
+        "wing_scope_radius_arcsec": float(r_core),
+        "unmodeled_wing_fraction": float(wing_fraction),
+    }
+
+
+def _exceeds_nonnegative_ee_bound(source, target, max_size, config):
+    """Exact probability bound: True when no non-negative kernel <= ``max_size`` can pass EE QC.
+
+    Let X ~ source on [-H, H]^2 and Y ~ kernel >= 0 on [-h, h]^2 (h = (max_size - 1) / 2)
+    be independent, and Z = X + Y. Any matched profile passing ``encircled_energy_tolerance``
+    satisfies P(|Z| > a) <= 1 - EE_target(a) + tol_ee + rim_mass(h), where rim_mass(h) is
+    the mass of X outside [-(H - h), H - h]^2 that can spill outside the finite stamp.
+    From {|X| <= r0} & {|Y| > rho} => {|Z| > rho - r0} we get
+    P(|Y| > rho) <= P(|Z| > rho - r0) / EE_source(r0), and from
+    {|X| > R + rho, X in interior} & {|Y| <= rho} => {|Z| > R, Z in stamp} we obtain a
+    strict lower bound on 1 - EE_matched(R) without any symmetry or unimodality assumption.
+    """
+    source = np.asarray(source, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    s_sum = float(np.sum(source))
+    t_sum = float(np.sum(target))
+    if not (s_sum > 0 and t_sum > 0):
+        return False
+    source = source / s_sum
+    target = target / t_sum
+    y, x = _centered_coordinates(source.shape)
+    hy = (source.shape[0] - 1) / 2.0
+    hx = (source.shape[1] - 1) / 2.0
+    if min(hy, hx) <= 2.0:
+        return False
+    r = np.hypot(x, y)
+    half_k = max(0.0, (int(max_size) - 1) / 2.0)
+    interior = (np.abs(y) <= max(0.0, hy - half_k)) & (np.abs(x) <= max(0.0, hx - half_k))
+    rim_mass = float(np.sum(source[~interior]))
+    tol_ee = float(config.encircled_energy_tolerance)
+
+    r_flat = r.ravel()
+    order = np.argsort(r_flat, kind="mergesort")
+    sorted_r = r_flat[order]
+    cdf_s = np.cumsum(source.ravel()[order])
+    cdf_t = np.cumsum(target.ravel()[order])
+
+    r_int = r[interior].ravel()
+    if r_int.size == 0:
+        return False
+    order_int = np.argsort(r_int, kind="mergesort")
+    sorted_r_int = r_int[order_int]
+    s_int_sorted = source[interior].ravel()[order_int]
+    cdf_int = np.cumsum(s_int_sorted)
+    total_int = float(cdf_int[-1])
+
+    def ee_s(rad):
+        idx = int(np.searchsorted(sorted_r, rad, side="right")) - 1
+        return float(cdf_s[idx]) if idx >= 0 else 0.0
+
+    def ee_t(rad):
+        idx = int(np.searchsorted(sorted_r, rad, side="right")) - 1
+        return float(cdf_t[idx]) if idx >= 0 else 0.0
+
+    def p_int_gt(rad):
+        idx = int(np.searchsorted(sorted_r_int, rad, side="right")) - 1
+        return max(0.0, total_int - (float(cdf_int[idx]) if idx >= 0 else 0.0))
+
+    r0_candidates = [rad for rad in (2.0, 3.0, 4.0, 6.0, 8.0) if ee_s(rad) > 0.5]
+    if not r0_candidates:
+        return False
+    radii = np.linspace(4.0, max(5.0, min(0.6 * min(hy, hx), 40.0)), 15)
+    eps = 1e-9
+    for r0 in r0_candidates:
+        c0 = ee_s(r0)
+        for rho in radii:
+            if rho <= r0 + 1.0:
+                continue
+            u = ((1.0 - ee_t(max(0.0, rho - r0 - eps)) + tol_ee) + rim_mass) / c0
+            if u >= 1.0:
+                continue
+            keep_k = 1.0 - u
+            for rad in radii:
+                req_upper = 1.0 - ee_t(rad) + tol_ee
+                lower = p_int_gt(rad + rho + eps) * keep_k
+                if lower > req_upper + eps:
+                    return True
+    return False
 
 
 def _bin_psf_centered(array, factor):
@@ -1001,6 +1227,7 @@ class SafePointSpreadFunction:
             edge_tolerance=config.psf_edge_mass_tolerance,
             negative_peak_tolerance=config.negative_peak_tolerance,
             negative_mass_tolerance=config.negative_mass_tolerance,
+            provenance={"psf_model_scope": "gaussian-core", "wing_light_modeled": False},
         )
 
     @classmethod
@@ -1365,6 +1592,9 @@ class SafePointSpreadFunction:
     def _match_one(cls, model, target_model, native_sampling, config):
         native_sampling = PixelSampling.from_value(native_sampling)
         source = _resample_model(model, native_sampling)
+        source, scope_info = _align_source_wing_scope(
+            source, model, target_model, native_sampling, config
+        )
         target = _resample_model(target_model, native_sampling)
         source, target = _common_shape(source, target)
         source /= np.sum(source, dtype=np.float64)
@@ -1373,33 +1603,57 @@ class SafePointSpreadFunction:
             kernel = np.ones((1, 1), dtype=np.float32)
             matched = source.copy()
             metrics = _kernel_metrics(kernel, matched, target)
+            if scope_info is not None:
+                metrics.update(scope_info)
             return kernel, matched, target, metrics
 
         variance_source = np.sum(np.square(_centered_coordinates(source.shape)[0]) * source)
         variance_target = np.sum(np.square(_centered_coordinates(target.shape)[0]) * target)
-        required_size = _required_kernel_size(variance_source, variance_target)
+        required_size = _required_kernel_size(
+            variance_source,
+            variance_target,
+            core_sigma_source=_core_sigma_pixels(model, native_sampling),
+            core_sigma_target=_core_sigma_pixels(target_model, native_sampling),
+        )
         initial_size = required_size
         max_size = min(config.max_kernel_size, min(source.shape))
         if max_size % 2 == 0:
             max_size -= 1
         if required_size > max_size:
-            return _binned_kernel_match([source], [target], [1.0], required_size, max_size, config)
+            kernel, matched, target_out, metrics = _binned_kernel_match(
+                [source], [target], [1.0], required_size, max_size, config
+            )
+            if scope_info is not None:
+                metrics.update(scope_info)
+            return kernel, matched, target_out, metrics
+        if _exceeds_nonnegative_ee_bound(source, target, max_size, config):
+            raise RuntimeError(
+                "positive kernel cannot match target encircled energy within tolerance "
+                f"(source outer wing exceeds target within max_kernel_size={max_size})"
+            )
         initial_size = min(initial_size, max_size)
         if initial_size % 2 == 0:
             initial_size += 1
         best = None
-        for size in range(initial_size, max_size + 1, 4):
-            if size % 2 == 0:
-                size += 1
+        sizes = [size + (1 - size % 2) for size in range(initial_size, max_size + 1, 4)]
+        sizes = [size for index, size in enumerate(sizes) if size <= max_size and size not in sizes[:index]]
+        if not sizes:
+            sizes = [max_size]
+        for size in sizes:
+            at_max = size == sizes[-1]
             for regularization in config.kernel_regularization:
                 kernel, matched = _solve_kernel(source, target, size, regularization)
                 metrics = _kernel_metrics(kernel, matched, target)
                 metrics["regularization"] = float(regularization)
                 metrics["kernel_size"] = float(size)
+                if scope_info is not None:
+                    metrics.update(scope_info)
                 if best is None or metrics["l1_error"] < best[3]["l1_error"]:
                     best = (kernel, matched, target, metrics)
                 if _passes_qc(metrics, config):
                     return kernel, matched, target, metrics
+                if not at_max and _fails_only_on_edge_mass(metrics, config):
+                    break
         assert best is not None
         raise RuntimeError(
             "positive kernel did not pass QC: "
@@ -1423,22 +1677,38 @@ class SafePointSpreadFunction:
                 config,
             )
 
-        source_arrays = [
-            _resample_model(sample.model, native_sampling)
-            for sample in ensemble.samples
+        target_models = (
+            [target_model for _ in ensemble.samples]
+            if target_samples is None
+            else list(target_samples)
+        )
+        if len(target_models) != len(ensemble.samples):
+            raise ValueError("Target PSF ensemble does not match the source ensemble")
+        source_arrays = []
+        scope_infos = []
+        for sample, target_item in zip(ensemble.samples, target_models):
+            resampled = _resample_model(sample.model, native_sampling)
+            aligned, scope_info = _align_source_wing_scope(
+                resampled, sample.model, target_item, native_sampling, config
+            )
+            source_arrays.append(aligned)
+            if scope_info is not None:
+                scope_infos.append(scope_info)
+        ensemble_scope_info = None
+        if scope_infos:
+            ensemble_scope_info = {
+                "wing_scope_aligned": 1.0,
+                "wing_scope_radius_arcsec": min(
+                    item["wing_scope_radius_arcsec"] for item in scope_infos
+                ),
+                "unmodeled_wing_fraction": max(
+                    item["unmodeled_wing_fraction"] for item in scope_infos
+                ),
+            }
+        target_arrays = [
+            _resample_model(model, native_sampling)
+            for model in target_models
         ]
-        if target_samples is None:
-            target_arrays = [
-                _resample_model(target_model, native_sampling)
-                for _ in ensemble.samples
-            ]
-        else:
-            if len(target_samples) != len(ensemble.samples):
-                raise ValueError("Target PSF ensemble does not match the source ensemble")
-            target_arrays = [
-                _resample_model(model, native_sampling)
-                for model in target_samples
-            ]
         original_ensemble_size = len(source_arrays)
         original_weights = np.asarray([sample.weight for sample in ensemble.samples], dtype=float)
         grouped = {}
@@ -1479,6 +1749,8 @@ class SafePointSpreadFunction:
                 "ensemble_size": float(len(sources)),
                 "ensemble_samples": float(original_ensemble_size),
             })
+            if ensemble_scope_info is not None:
+                metrics.update(ensemble_scope_info)
             matched_mean = sum(weight * item for weight, item in zip(weights, sources))
             target_mean = sum(weight * item for weight, item in zip(weights, targets))
             return kernel, matched_mean, target_mean, metrics
@@ -1486,7 +1758,20 @@ class SafePointSpreadFunction:
         source_mean = sum(weight * item for weight, item in zip(weights, sources))
         variance_source = np.sum(np.square(_centered_coordinates(shape)[0]) * source_mean)
         variance_target = np.sum(np.square(_centered_coordinates(shape)[0]) * targets[0])
-        required_size = _required_kernel_size(variance_source, variance_target)
+        mean_core_source = float(np.sum([
+            sample.weight * _core_sigma_pixels(sample.model, native_sampling)
+            for sample in ensemble.samples
+        ]))
+        mean_core_target = float(np.mean([
+            _core_sigma_pixels(model, native_sampling)
+            for model in target_models
+        ]))
+        required_size = _required_kernel_size(
+            variance_source,
+            variance_target,
+            core_sigma_source=mean_core_source,
+            core_sigma_target=mean_core_target,
+        )
         initial_size = required_size
         max_size = min(config.max_kernel_size, min(shape))
         if max_size % 2 == 0:
@@ -1496,14 +1781,27 @@ class SafePointSpreadFunction:
                 sources, targets, weights, required_size, max_size, config
             )
             metrics["ensemble_samples"] = float(original_ensemble_size)
+            if ensemble_scope_info is not None:
+                metrics.update(ensemble_scope_info)
             return kernel, matched_mean, target_mean, metrics
+        if any(
+            _exceeds_nonnegative_ee_bound(source, target, max_size, config)
+            for source, target in zip(sources, targets)
+        ):
+            raise RuntimeError(
+                "positive ensemble kernel cannot match target encircled energy within tolerance "
+                f"(source outer wing exceeds target within max_kernel_size={max_size})"
+            )
         initial_size = min(initial_size, max_size)
         if initial_size % 2 == 0:
             initial_size += 1
         best = None
-        for size in range(initial_size, max_size + 1, 4):
-            if size % 2 == 0:
-                size += 1
+        sizes = [size + (1 - size % 2) for size in range(initial_size, max_size + 1, 4)]
+        sizes = [size for index, size in enumerate(sizes) if size <= max_size and size not in sizes[:index]]
+        if not sizes:
+            sizes = [max_size]
+        for size in sizes:
+            at_max = size == sizes[-1]
             for regularization in config.kernel_regularization:
                 kernel, matched_items = _solve_kernel_ensemble(
                     sources,
@@ -1529,6 +1827,8 @@ class SafePointSpreadFunction:
                 metrics["ensemble_size"] = float(len(sources))
                 metrics["ensemble_samples"] = float(original_ensemble_size)
                 metrics["worst_sample"] = float(worst_l1_index)
+                if ensemble_scope_info is not None:
+                    metrics.update(ensemble_scope_info)
                 matched_mean = sum(
                     weight * item for weight, item in zip(weights, matched_items)
                 )
@@ -1538,6 +1838,8 @@ class SafePointSpreadFunction:
                     best = candidate
                 if _passes_qc(metrics, config):
                     return candidate
+                if not at_max and _fails_only_on_edge_mass(metrics, config):
+                    break
         assert best is not None
         raise RuntimeError(
             "positive ensemble kernel did not pass worst-case QC: "
@@ -1601,11 +1903,14 @@ class SafePointSpreadFunction:
                 negative_peak_tolerance=config.negative_peak_tolerance,
                 negative_mass_tolerance=config.negative_mass_tolerance,
                 frame=samples[0].model.frame,
+                provenance=_target_scope_provenance(
+                    [sample.model for sample in samples], sigma_arcsec
+                ),
             )
         return rendered
 
     @staticmethod
-    def _match_key(ensemble, target_samples, native_sampling):
+    def _match_key(ensemble, target_samples, native_sampling, config=None):
         """Digest of every input of ``_match_ensemble`` (identical bands share one solve)."""
         digest = sha256()
 
@@ -1614,13 +1919,25 @@ class SafePointSpreadFunction:
             digest.update(repr(data.shape).encode())
             digest.update(data.view(np.uint8))
             sampling = None if model.sampling is None else model.sampling.to_dict()
-            digest.update(repr((float(model.pixel_scale_arcsec), model.frame, sampling)).encode())
+            prov = getattr(model, "provenance", None) or {}
+            scope_tag = (
+                prov.get("wing_light_modeled"),
+                prov.get("target_core_scope_arcsec"),
+                prov.get("validation_radius_pixel"),
+                prov.get("oversample"),
+            )
+            digest.update(
+                repr((float(model.pixel_scale_arcsec), model.frame, sampling, scope_tag)).encode()
+            )
 
         for sample, target in zip(ensemble.samples, target_samples):
             add_model(sample.model)
             digest.update(repr((float(sample.weight), sample.phase)).encode())
             add_model(target)
-        digest.update(repr(PixelSampling.from_value(native_sampling).to_dict()).encode())
+        policy = None if config is None else getattr(config, "wing_scope_policy", None)
+        digest.update(
+            repr((PixelSampling.from_value(native_sampling).to_dict(), policy)).encode()
+        )
         return digest.hexdigest()
 
     @classmethod
@@ -1666,6 +1983,7 @@ class SafePointSpreadFunction:
             base.pixel_scale_arcsec,
             f"target:{base.source}+gaussian({sigma_arcsec:.6g}arcsec)",
             edge_tolerance=max(config.kernel_edge_tolerance, 1e-3),
+            provenance=_target_scope_provenance([base], sigma_arcsec),
         )
         results = {}
         failures = {}
@@ -1709,7 +2027,7 @@ class SafePointSpreadFunction:
                 target_samples = cls._target_samples(
                     ensemble, base_ensemble, sigma_arcsec, config, rendered=rendered
                 )
-                match_key = cls._match_key(ensemble, target_samples, native_sampling)
+                match_key = cls._match_key(ensemble, target_samples, native_sampling, config)
             except Exception as exc:
                 failures[key] = str(exc)
                 if stop_at_first_failure:
@@ -1868,6 +2186,20 @@ class SafePointSpreadFunction:
         for galaxy, observatories in prepared.items():
             for observatory, bands in observatories.items():
                 for band, result in bands.items():
+                    if result.metrics.get("wing_scope_aligned"):
+                        wing_pct = 100.0 * float(result.metrics.get("unmodeled_wing_fraction", 0.0))
+                        r_scope = float(result.metrics.get("wing_scope_radius_arcsec", 0.0))
+                        target_id = f"{galaxy}/{observatory}/{band}"
+                        emit_alert(
+                            f"Target PSF models only the core (wing_light_modeled=False) while "
+                            f"input PSF ({result.input_psf.source}) includes an extended outer "
+                            f"wing ({wing_pct:.2f}% beyond core taper r={r_scope:.3g}\"); "
+                            f"matched core-to-core within strict QC "
+                            f"(EE={result.metrics['ee_max_error']:.4g}, "
+                            f"L1={result.metrics['l1_error']:.4g}).",
+                            context=target_id,
+                            dedupe_key=f"psf.wing_scope_aligned.{target_id}",
+                        )
                     binning = result.metrics.get("solve_binning")
                     emit_detail(
                         f"Safe PSF kernel {galaxy}/{observatory}/{band}: shape={result.kernel.shape}, "
@@ -2091,6 +2423,11 @@ class SafePointSpreadFunction:
         updated_header["PSFSRC"] = (result.input_psf.source[:68], "Input PSF model source")
         updated_header["PSFEE"] = (result.metrics["ee_max_error"], "PSF encircled-energy error")
         updated_header["PSFL1"] = (result.metrics["l1_error"], "Normalized PSF L1 error")
+        if "unmodeled_wing_fraction" in result.metrics:
+            updated_header["PSFWINGF"] = (
+                float(result.metrics["unmodeled_wing_fraction"]),
+                "Input PSF wing frac outside core target",
+            )
         updated_header["PSFMATCH"] = (True, "Image was PSF matched")
         updated_header["PSFINVTL"] = (
             float(config.support_tolerance), "Max |kernel| weight on invalid input"
@@ -2273,6 +2610,9 @@ def write_psf_artifact(path, model, result=None, ensemble=None):
             ("kernel_sum_error", "QCSUM"),
             ("regularization", "REGUL"),
             ("kernel_size", "KERNSIZE"),
+            ("wing_scope_aligned", "WSCOPAL"),
+            ("wing_scope_radius_arcsec", "WSCOPR"),
+            ("unmodeled_wing_fraction", "UWINGF"),
         ):
             if key in result.metrics:
                 metric_header[name] = float(result.metrics[key])
@@ -2349,6 +2689,9 @@ def read_psf_artifact(path, *, include_ensemble=False):
             "QCSUM": "kernel_sum_error",
             "REGUL": "regularization",
             "KERNSIZE": "kernel_size",
+            "WSCOPAL": "wing_scope_aligned",
+            "WSCOPR": "wing_scope_radius_arcsec",
+            "UWINGF": "unmodeled_wing_fraction",
         }
         metrics = {name: float(kh[key]) for key, name in metric_names.items() if key in kh}
         result = PSFMatchResult(
